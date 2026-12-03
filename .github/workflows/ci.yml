@@ -135,7 +135,9 @@ jobs:
 
       - name: Test suite
         shell: msys2 {0}
-        run: sh tests/run-tests.sh ./bcm.exe
+        run: |
+          sh tests/run-tests.sh ./bcm.exe
+          sh tests/cli-tests.sh ./bcm.exe
 
       - name: Compatibility with BCM 1.65
         shell: msys2 {0}

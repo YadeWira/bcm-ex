@@ -72,6 +72,7 @@ jobs:
         run: |
           file src/bcm
           sh current/tests/run-tests.sh src/bcm
+          sh current/tests/cli-tests.sh src/bcm
           sh current/tests/check-compat.sh src/bcm
 
       - name: Package
@@ -165,6 +166,7 @@ jobs:
           exe=$(ls dist/bcm-ex-*/bcm.exe | head -1)
           echo "testing $exe"
           sh tests/run-tests.sh "$exe"
+          sh tests/cli-tests.sh "$exe"
           sh tests/check-compat.sh "$exe"
 
   attach:

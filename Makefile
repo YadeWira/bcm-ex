@@ -63,7 +63,7 @@ $(BUILD):
 $(BUILD)/libsais.o: $(LIBSAIS_SRC) $(LIBSAIS_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) $(OMP_CFLAGS) -I$(LIBSAIS_DIR) -c -o $@ $(LIBSAIS_SRC)
 
-$(BUILD)/bcm.o: $(SRCDIR)/bcm.cpp $(SRCDIR)/platform.h $(SRCDIR)/x86f.h $(SRCDIR)/cm1.h $(SRCDIR)/cm2.h $(SRCDIR)/cm1_tables.h $(LIBSAIS_HDR) | $(BUILD)
+$(BUILD)/bcm.o: $(SRCDIR)/bcm.cpp $(SRCDIR)/platform.h $(SRCDIR)/x86f.h $(SRCDIR)/cm1.h $(SRCDIR)/cm2.h $(SRCDIR)/cm1_tables.h $(SRCDIR)/sys.h $(SRCDIR)/cli.h $(LIBSAIS_HDR) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(OMP_CXXFLAGS) -I$(LIBSAIS_DIR) -c -o $@ $(SRCDIR)/bcm.cpp
 
 $(OUT): $(OBJS)
@@ -95,6 +95,7 @@ stage-tests: $(BUILD)/stage-tests
 
 check: $(OUT)
 	sh tests/run-tests.sh ./$(OUT)
+	sh tests/cli-tests.sh ./$(OUT)
 	sh tests/check-libsais.sh
 	sh tests/check-compat.sh ./$(OUT)
 

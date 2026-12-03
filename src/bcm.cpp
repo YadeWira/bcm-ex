@@ -44,6 +44,8 @@ instead of trusted, and the input timestamps are restored safely.
 #include <limits.h>
 
 #include <chrono>
+#include <string>
+#include <stdarg.h>
 
 // Threads come from OpenMP, here and inside libsais (built with
 // -DLIBSAIS_OPENMP). Without OpenMP everything runs on one thread and -j is
@@ -86,7 +88,7 @@ typedef signed long long S64;
 
 #define BCM2_FLAG_X86 1
 #define BCM2_FLAG_LZP 2
-#define BCM_EX_VERSION "2.1.1"
+#define BCM_EX_VERSION "2.2.0"
 
 #define BCM_MAX_BLOCK_MB 2047
 
@@ -94,6 +96,46 @@ typedef signed long long S64;
 
 static FILE* in;
 static FILE* out;
+
+// Errors. The codec never exits by itself: it throws BcmError, and the command
+// line reports the file and goes on with the next one. code 1: the file could
+// not be processed (missing, damaged, refused, disk full); code 3: an internal
+// error, which is a bug. Nothing throws on a worker thread: the code that runs
+// in an OpenMP section only sets flags, checked after the section.
+struct BcmError
+{
+    std::string msg;
+    int code;
+    BcmError(const std::string& m, int c): msg(m), code(c) {}
+};
+
+static std::string Format(const char* fmt, va_list ap)
+{
+    char buf[1024];
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    return std::string(buf);
+}
+
+#if defined(__GNUC__)
+__attribute__((noreturn, format(printf, 1, 2)))
+#endif
+static void Fail(const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const std::string m=Format(fmt, ap);
+    va_end(ap);
+    throw BcmError(m, 1);
+}
+
+// "Read error: <strerror>" for the current errno.
+#if defined(__GNUC__)
+__attribute__((noreturn))
+#endif
+static void FailErrno(const char* what)
+{
+    Fail("%s: %s", what, strerror(errno));
+}
 
 // The stream header is little-endian and is written byte by byte, so a build on
 // any host writes the same four bytes.
@@ -106,21 +148,7 @@ static void WriteU32LE(FILE* f, U32 x)
     b[2]=U8(x>>16);
     b[3]=U8(x>>24);
     if (fwrite(b, 1, 4, f)!=4)
-    {
-        perror("Write error");
-        exit(1);
-    }
-}
-
-static U32 ReadU32LE(FILE* f)
-{
-    U8 b[4];
-    if (fread(b, 1, 4, f)!=4)
-    {
-        fprintf(stderr, "Unexpected end of file\n");
-        exit(1);
-    }
-    return U32(b[0])|(U32(b[1])<<8)|(U32(b[2])<<16)|(U32(b[3])<<24);
+        FailErrno("Write error");
 }
 
 // Unaligned little-endian load. A plain pointer cast is undefined behaviour in
@@ -140,15 +168,21 @@ static inline U32 LoadU32LE(const U8* p)
 
 static U8 g_obuf[1<<16];
 static size_t g_opos=0;
+static int g_out_bad=0; // errno of a failed write, checked by the caller
 
+// Runs on the encoder's thread, which may be an OpenMP worker: it records a
+// failure instead of throwing, and the encoder stops writing after it.
 static void FlushOut()
 {
-    if (g_opos && fwrite(g_obuf, 1, g_opos, out)!=g_opos)
-    {
-        perror("Write error");
-        exit(1);
-    }
+    if (g_opos && !g_out_bad && fwrite(g_obuf, 1, g_opos, out)!=g_opos)
+        g_out_bad=errno? errno: EIO;
     g_opos=0;
+}
+
+static void CheckOut()
+{
+    if (g_out_bad)
+        Fail("Write error: %s", strerror(g_out_bad));
 }
 
 static inline void PutByte(int c)
@@ -161,6 +195,7 @@ static inline void PutByte(int c)
 static U8 g_ibuf[1<<16];
 static size_t g_ipos=0;
 static size_t g_ilen=0;
+static S64 g_iread=0; // bytes of `in` the coder has read, for the progress
 static int g_eof_reads=0;
 static int g_in_bad=0; // 1: read error, 2: input ended long before the stream
 
@@ -174,6 +209,7 @@ static int RefillIn()
 {
     g_ilen=fread(g_ibuf, 1, sizeof(g_ibuf), in);
     g_ipos=0;
+    g_iread+=S64(g_ilen);
     if (!g_ilen)
     {
         if (ferror(in))
@@ -188,34 +224,14 @@ static int RefillIn()
 static void CheckIn()
 {
     if (g_in_bad==1)
-    {
-        perror("Read error");
-        exit(1);
-    }
+        Fail("Read error");
     if (g_in_bad)
-    {
-        fprintf(stderr, "Unexpected end of file\n");
-        exit(1);
-    }
+        Fail("Unexpected end of file");
 }
 
 static inline int GetByte()
 {
     return g_ipos<g_ilen? g_ibuf[g_ipos++]: RefillIn();
-}
-
-// Position of `in` as the coder sees it, and of `out` including what is still
-// in the buffer; -1 if the stream cannot tell (a pipe).
-static S64 InPos()
-{
-    const S64 a=bcm_ftell(in);
-    return a<0? a: a-S64(g_ilen-g_ipos);
-}
-
-static S64 OutPos()
-{
-    const S64 b=bcm_ftell(out);
-    return b<0? b: b+S64(g_opos);
 }
 
 struct Encoder
@@ -485,6 +501,11 @@ struct CRC
         return crc^0xFFFFFFFF;
     }
 
+    void Reset()
+    {
+        crc=0xFFFFFFFF;
+    }
+
     void Update(const U8* s, int n)
     {
         U32 x=crc;
@@ -519,10 +540,7 @@ inline T* MemAlloc(size_t n)
 
     T* p=reinterpret_cast<T*>(malloc(n*sizeof(T)));
     if (!p)
-    {
-        perror("Malloc() failed");
-        exit(1);
-    }
+        Fail("Out of memory (%.0f MB more were needed)", double(n)*sizeof(T)/1e6);
     return p;
 }
 
@@ -583,25 +601,40 @@ static bool LooksLikeX86(FILE* f, int bsize)
     free(buf);
 
     if (bcm_fseek(f, pos, SEEK_SET))
-    {
-        perror("Fseek() failed");
-        exit(1);
-    }
+        FailErrno("Seek error");
     clearerr(f);
     return looks;
 }
 
-// Progress goes to stderr, and only when the size is known: a pipe cannot tell.
+// Hooks the command line fills in (cli.h). Progress may be called from a worker
+// thread: it only reads its argument and writes to stderr. CheckCancel runs on
+// the main thread between blocks.
+static void Progress(S64 done);
+static void CheckCancel();
 
-static void ReportProgress()
+static int g_test=0;          // decompress and verify, write nothing
+static FILE* g_cmp=NULL;      // when set, decoded bytes are compared with it
+static S64 g_max_output=-1;   // --max-output, -1: no limit
+static S64 g_max_memory=-1;   // --max-memory, -1: no limit
+static S64 g_model_memory=0;  // the decoder's tables, for --max-memory
+static S64 g_total=-1;        // the size the progress counts against
+static S64 g_in_size=0;       // bytes compressed by the last Compress
+static S64 g_out_size=0;      // bytes decoded by the last Decompress
+
+// Every file starts from the same state.
+static void ResetCoder()
 {
-    const S64 a=InPos();
-    const S64 b=out? OutPos(): 0;
-    if (a>=0 && b>=0)
-        fprintf(stderr, "%lld -> %lld\r", (long long)a, (long long)b);
+    g_opos=0;
+    g_out_bad=0;
+    g_ipos=0;
+    g_ilen=0;
+    g_iread=0;
+    g_eof_reads=0;
+    g_in_bad=0;
+    g_in_size=0;
+    g_out_size=0;
+    crc.Reset();
 }
-
-static int g_test=0; // -t: decompress and verify, write nothing
 
 // Threads (-j#). libsais computes the same forward and inverse BWT with any
 // number of threads, and the model always runs on one thread over the blocks
@@ -660,10 +693,7 @@ static void Compress(int bsize, uint32_t filter)
     {
         flen=bcm_ftell(in);
         if (flen<0)
-        {
-            perror("Ftell() failed");
-            exit(1);
-        }
+            FailErrno("Seek error");
         rewind(in);
     }
     else
@@ -675,13 +705,22 @@ static void Compress(int bsize, uint32_t filter)
     if (flen>=0 && bsize>flen)
         bsize=int(flen);
 
-    U8* buf[2];
-    buf[0]=MemAlloc<U8>(size_t(bsize));
-    buf[1]=NULL; // the second one only when two blocks overlap
+    U8* buf[2]={NULL, NULL}; // the second one only when two blocks overlap
     int* ptr=NULL;
+    M* cm=NULL;
+    // Whatever happens, an error included, the buffers and the model go.
+    struct Release
+    {
+        U8** b; int** p; M** m;
+        ~Release() { free(b[0]); free(b[1]); free(*p); delete *m; }
+    } release={buf, &ptr, &cm};
+    (void)release;
+
+    buf[0]=MemAlloc<U8>(size_t(bsize));
     S64 block_off=0;
     bool more=true;
     int bwt_err=0;
+    g_total=flen;
 
     // Reads the next block into b, filters and transforms it. Returns its
     // length, 0 at the end of the input; *idx is the BWT index. It touches only
@@ -723,7 +762,8 @@ static void Compress(int bsize, uint32_t filter)
     int idx=0;
     int n=prepare(buf[0], g_threads, &idx);
 
-    M* const cm=new M;
+    cm=new M;
+    S64 coded=0; // bytes the model has coded, for the progress
 
     while (n>0 && !bwt_err)
     {
@@ -746,7 +786,11 @@ static void Compress(int bsize, uint32_t filter)
                 #pragma omp section
 #endif
                 for (int i=0; i<n; ++i)
+                {
                     cm->Put(b[i]);
+                    if (!(i&0xFFFF))
+                        Progress(coded+i);
+                }
 #if defined(_OPENMP)
                 #pragma omp section
 #endif
@@ -756,37 +800,36 @@ static void Compress(int bsize, uint32_t filter)
         }
         else
         {
+            const U8* const b=buf[cur];
             for (int i=0; i<n; ++i)
-                cm->Put(buf[cur][i]);
+            {
+                cm->Put(b[i]);
+                if (!(i&0xFFFF))
+                    Progress(coded+i);
+            }
             n2=prepare(buf[cur], g_threads, &idx2);
         }
 
+        coded+=n;
+        Progress(coded);
+        CheckOut();
+        CheckCancel();
         n=n2;
         idx=idx2;
-        ReportProgress();
     }
 
     if (bwt_err)
-    {
-        fprintf(stderr, "Libsais_bwt() failed\n");
-        exit(1);
-    }
+        throw BcmError("libsais_bwt() failed", 3);
 
     if (ferror(in))
-    {
-        perror("Read error");
-        exit(1);
-    }
+        Fail("Read error");
 
     cm->Put32(0); // EOF
     cm->Put32(crc()); // CRC32
 
     cm->Flush();
-    delete cm;
-
-    free(buf[0]);
-    free(buf[1]);
-    free(ptr);
+    CheckOut();
+    g_in_size=block_off;
 }
 
 // max_block: the largest block the stream may hold. A BCM2 header states the
@@ -800,11 +843,24 @@ static void Decompress(uint32_t filter, int max_block)
 
     int bsize=0;
     U8* buf[2]={NULL, NULL};
+    U8* cmpbuf=NULL; // the original's bytes, when verifying against it
     int freq[2][256];
     int* ptr=NULL;
-    int err=0; // set by finish(): 1 corrupt stream, 2 write error
+    // set by finish(): 1 corrupt stream, 2 write error, 3 differs from the
+    // original (verifying), 4 more output than --max-output allows
+    int err=0;
+    int werr=0;
+    S64 written=0;
 
-    M* cm=new M;
+    M* cm=NULL;
+    struct Release
+    {
+        U8** b; U8** c; int** p; M** m;
+        ~Release() { free(b[0]); free(b[1]); free(*c); free(*p); delete *m; }
+    } release={buf, &cmpbuf, &ptr, &cm};
+    (void)release;
+
+    cm=new M;
     cm->Init();
 
     // A block's header: its length (0 at the end of the stream) and its BWT
@@ -821,33 +877,37 @@ static void Decompress(uint32_t filter, int max_block)
             // a length that asks for more memory than the encoder can have
             // used.
             if (n>max_block)
-            {
-                fprintf(stderr, "Corrupt input: block size %d is out of range\n", n);
-                exit(1);
-            }
+                Fail("Corrupt input: block size %d is out of range", n);
+            // --max-memory: checked here, where a BCM! stream first states
+            // its block size, before any block buffer is reserved.
+            const S64 need=S64(n)*5+(g_threads>1? S64(n): 0)+g_model_memory;
+            if (g_max_memory>=0 && need>g_max_memory)
+                Fail("needs about %.1f MB of memory to decode (%d-byte blocks), more than"
+                     " --max-memory", double(need)/1e6, n);
             bsize=n;
         }
 
         *idx=int(cm->Get32());
         if (n>bsize || *idx<1 || *idx>n)
-        {
-            fprintf(stderr, "Corrupt input!\n");
-            exit(1);
-        }
+            Fail("Corrupt input");
         return n;
     };
 
     // The model decodes a block into slot s, counting its bytes. It touches
     // only the model and `in`.
+    // Buffers are allocated by the caller, never here: this may run on a
+    // worker thread, which must not throw.
     auto body=[&](int s, int n)
     {
-        if (!buf[s])
-            buf[s]=MemAlloc<U8>(size_t(bsize));
         U8* const b=buf[s];
         int* const f=freq[s];
         memset(f, 0, sizeof(freq[0]));
         for (int i=0; i<n && !g_in_bad; ++i)
+        {
             ++f[b[i]=U8(cm->Get())];
+            if (!(i&0xFFFF))
+                Progress(g_iread);
+        }
     };
 
     // Inverse BW-transform of slot s, in place, then the filter, the CRC and
@@ -860,8 +920,6 @@ static void Decompress(uint32_t filter, int max_block)
     // walked its own array without a check and read ptr[-1].)
     auto finish=[&](int s, int n, int idx, int threads)
     {
-        if (!ptr)
-            ptr=MemAlloc<int>(size_t(bsize)+1); // libsais needs n+1
         U8* const b=buf[s];
         if (Unbwt(b, ptr, n, freq[s], idx, threads)!=0)
         {
@@ -874,16 +932,41 @@ static void Decompress(uint32_t filter, int max_block)
         block_off+=size_t(n);
 
         crc.Update(b, n);
+        written+=n;
 
-        if (!g_test && fwrite(b, 1, size_t(n), out)!=size_t(n))
+        if (g_max_output>=0 && written>g_max_output)
+            err=4;
+        else if (g_cmp)
+        {
+            if (fread(cmpbuf, 1, size_t(n), g_cmp)!=size_t(n) || memcmp(cmpbuf, b, size_t(n)))
+                err=3;
+        }
+        else if (!g_test && fwrite(b, 1, size_t(n), out)!=size_t(n))
+        {
             err=2;
+            werr=errno;
+        }
+    };
+
+    // Everything a block needs, before any of it runs on a worker thread.
+    auto reserve=[&](int s)
+    {
+        if (!buf[s])
+            buf[s]=MemAlloc<U8>(size_t(bsize));
+        if (!ptr)
+            ptr=MemAlloc<int>(size_t(bsize)+1); // libsais needs n+1
+        if (g_cmp && !cmpbuf)
+            cmpbuf=MemAlloc<U8>(size_t(bsize));
     };
 
     int cur=0;
     int idx=0;
     int n=header(&idx);
     if (n>0)
+    {
+        reserve(cur);
         body(cur, n);
+    }
 
     U32 stored_crc=0;
     bool have_crc=false;
@@ -906,9 +989,11 @@ static void Decompress(uint32_t filter, int max_block)
             cm=NULL;
         }
 
+        reserve(cur);
         if (g_threads>1 && n2>0)
         {
             const int nxt=cur^1;
+            reserve(nxt);
 #if defined(_OPENMP)
             #pragma omp parallel sections num_threads(2)
 #endif
@@ -933,477 +1018,34 @@ static void Decompress(uint32_t filter, int max_block)
 
         CheckIn();
         if (err==2)
-        {
-            perror("Fwrite() failed");
-            exit(1);
-        }
+            Fail("Write error: %s", strerror(werr? werr: EIO));
+        if (err==3)
+            throw BcmError("the decoded stream differs from the original", 3);
+        if (err==4)
+            Fail("Output larger than --max-output (%lld bytes)", (long long)g_max_output);
         if (err)
-        {
-            fprintf(stderr, "Corrupt input!\n");
-            exit(1);
-        }
+            Fail("Corrupt input");
 
         n=n2;
         idx=idx2;
-        ReportProgress();
+        Progress(g_iread);
+        CheckCancel();
     }
 
     if (!have_crc)
     {
         stored_crc=cm->Get32(); // an empty stream
         CheckIn();
-        delete cm;
     }
     if (stored_crc!=crc())
     {
-        fprintf(stderr, "CRC error!\n");
-        exit(1);
+        if (g_cmp)
+            throw BcmError("the CRC of the decoded stream does not match", 3);
+        Fail("CRC error: the stream is damaged");
     }
-
-    free(buf[0]);
-    free(buf[1]);
-    free(ptr);
+    if (g_cmp && getc(g_cmp)!=EOF)
+        throw BcmError("the decoded stream is shorter than the original", 3);
+    g_out_size=written;
 }
 
-static void Usage(FILE* f)
-{
-    fprintf(f,
-            "BCM-ex - A BWT-based file compressor, v" BCM_EX_VERSION "\n"
-            "Copyright (C) 2008-2021 Ilya Muravyov\n"
-            "Extended line (bcm-ex). Writes the BCM2 container, reads BCM 1.x.\n"
-            "\n"
-            "Usage: bcm [options] infile [outfile]\n"
-            "\n"
-            "  -b# Block size in MB (default: 16, maximum: 2047)\n"
-            "  -d  Decompress\n"
-            "  -j# Threads for the BWT (default: 4, -j0: one per processor).\n"
-            "      The output is the same with any number of threads\n"
-            "  -m# Model: -m1 mixing (default), -m2 stronger mixing (about 2x\n"
-            "      slower than -m1, up to ~180 MB more memory), -m0 BCM's\n"
-            "      original model (what bcm-ex 2.0 wrote, about 3x faster)\n"
-            "  -t  Test the compressed file and exit; writes nothing\n"
-            "  -x  x86 filter: -x+ always, -x- never, -x decide from the data\n"
-            "      (the default; it pays off on machine code and costs little\n"
-            "      elsewhere). Reads BCM! files from 1.x as well as BCM2.\n"
-            "  -f  Force overwrite of the output file\n"
-            "  -h, --help     Show this help and exit\n"
-            "  -V, --version  Show the version and exit\n"
-            "\n"
-            "Use '-' as infile to read standard input, and as outfile to write\n"
-            "standard output. Without an outfile the name is derived from infile\n"
-            "('.bcm' is added, or removed when decompressing).\n"
-            "\n"
-            "Exit status: 0 success, 1 a file could not be processed,\n"
-            "2 a usage error.\n");
-}
-
-int main(int argc, char** argv)
-{
-    const std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
-
-    int bsize=1<<24; // 16 MB
-    int decompress=0;
-    int overwrite=0;
-    int method=1;
-
-    while (argc>1 && argv[1][0]=='-' && argv[1][1]!='\0')
-    {
-        if (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))
-        {
-            Usage(stdout);
-            return 0;
-        }
-        if (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V"))
-        {
-            printf("bcm-ex %s (writes BCM2, reads BCM 1.x, libsais %s)\n",
-                   BCM_EX_VERSION, LIBSAIS_VERSION_STRING);
-            return 0;
-        }
-
-        for (int i=1; argv[1][i]!='\0'; ++i)
-        {
-            switch (argv[1][i])
-            {
-            case '0':
-            case '1':
-            case '2':
-            case '3':
-            case '4':
-            case '5':
-            case '6':
-            case '7':
-            case '8':
-            case '9':
-                break; // Skip: bcm 1.65 accepted level numbers and ignored them
-            case 'b':
-            {
-                const char* v=&argv[1][i+1];
-                char* end=NULL;
-                errno=0;
-                const long mb=strtol(v, &end, 10);
-                if (end==v || errno || mb<1 || mb>BCM_MAX_BLOCK_MB)
-                {
-                    fprintf(stderr, "Block size is out of range (1..%d MB)\n",
-                            BCM_MAX_BLOCK_MB);
-                    exit(2);
-                }
-                bsize=int(mb<<20);
-                i=int(end-argv[1])-1; // the digits are consumed here
-                break;
-            }
-            case 'd':
-                decompress=1;
-                break;
-            case 'j':
-            {
-                // -j# threads, -j0 one per processor
-                const char* v=&argv[1][i+1];
-                char* end=NULL;
-                errno=0;
-                const long t=strtol(v, &end, 10);
-                if (end==v || errno || t<0 || t>256)
-                {
-                    fprintf(stderr, "Thread count is out of range (0..256)\n");
-                    exit(2);
-                }
-                g_threads=int(t);
-                i=int(end-argv[1])-1; // the digits are consumed here
-                break;
-            }
-            case 'm':
-                // -m0: BCM's model (what 2.0 wrote), -m1: mixing (default),
-                // -m2: stronger mixing
-                if (argv[1][i+1]>='0' && argv[1][i+1]<='2')
-                {
-                    method=argv[1][i+1]-'0';
-                    ++i;
-                }
-                else
-                {
-                    fprintf(stderr, "Unknown method: use -m0, -m1 or -m2\n");
-                    exit(2);
-                }
-                break;
-            case 't':
-                decompress=1;
-                g_test=1;
-                break;
-            case 'f':
-                overwrite=1;
-                break;
-            case 'x':
-                // -x+ always filter, -x- never, -x (or nothing) decide from the
-                // data. Documented in the usage text.
-                if (argv[1][i+1]=='+') { g_x86_mode=1; ++i; }
-                else if (argv[1][i+1]=='-') { g_x86_mode=-1; ++i; }
-                else g_x86_mode=0;
-                break;
-            default:
-                fprintf(stderr, "Unknown option '-%c'\n", argv[1][i]);
-                exit(2);
-            }
-        }
-        --argc;
-        ++argv;
-    }
-
-#if defined(_OPENMP)
-    {
-        const int procs=omp_get_num_procs();
-        if (g_threads==0)
-            g_threads=procs; // -j0
-        else if (g_threads<0)
-            g_threads=procs<BCM_DEFAULT_THREADS? procs: BCM_DEFAULT_THREADS;
-        // libsais' own team inside the two-block overlap
-        if (g_threads>2)
-            omp_set_max_active_levels(2);
-    }
-#else
-    g_threads=1; // built without OpenMP
-#endif
-
-    // Exit status: 0 success, 1 a file could not be processed (missing,
-    // damaged, refused), 2 a usage error (bad option or arguments).
-    if (argc<2)
-    {
-        Usage(stderr);
-        exit(2);
-    }
-    if (argc>3)
-    {
-        fprintf(stderr, "Too many arguments: bcm [options] infile [outfile]\n");
-        exit(2);
-    }
-
-    const int in_is_stdin=!strcmp(argv[1], "-");
-    const int out_is_stdout=(!g_test && argc>2 && !strcmp(argv[2], "-"));
-
-    if (in_is_stdin)
-    {
-        // A plain pipe or a terminal; the block size stays as configured.
-        bcm_set_binary_stdin();
-        in=stdin;
-    }
-    else
-    {
-        in=fopen(argv[1], "rb");
-        if (!in)
-        {
-            perror(argv[1]);
-            exit(1);
-        }
-    }
-
-    char ofname[FILENAME_MAX];
-    ofname[0]='\0';
-
-    if (out_is_stdout)
-        strcpy(ofname, "-");
-    else if (g_test)
-        ofname[0]='\0'; // no output at all
-    else if (argc<3)
-    {
-        if (in_is_stdin)
-        {
-            fprintf(stderr, "An output file is required when reading standard input\n");
-            exit(2);
-        }
-
-        const size_t len=strlen(argv[1]);
-        if (decompress)
-        {
-            if (len>4 && !strcmp(&argv[1][len-4], ".bcm"))
-            {
-                if (len-4>=sizeof(ofname))
-                {
-                    fprintf(stderr, "Input file name is too long\n");
-                    exit(1);
-                }
-                memcpy(ofname, argv[1], len-4);
-                ofname[len-4]='\0';
-            }
-            else
-            {
-                // No name to derive: never invent one (1.x wrote 'file.out').
-                fprintf(stderr, "'%s' does not end in .bcm: give the output name "
-                        "(bcm -d %s outfile)\n", argv[1], argv[1]);
-                exit(1);
-            }
-        }
-        else
-        {
-            if (len+4>=sizeof(ofname))
-            {
-                fprintf(stderr, "Input file name is too long\n");
-                exit(1);
-            }
-            snprintf(ofname, sizeof(ofname), "%s.bcm", argv[1]);
-        }
-    }
-    else
-    {
-        if (strlen(argv[2])>=sizeof(ofname))
-        {
-            fprintf(stderr, "Output file name is too long\n");
-            exit(1);
-        }
-        strcpy(ofname, argv[2]);
-    }
-
-    // Opening the output truncates it, so writing onto the input would destroy
-    // it before a byte is read: refused even with -f, also through a symlink
-    // or a hard link.
-    if (!g_test && !out_is_stdout && bcm_same_file(in, ofname))
-    {
-        fprintf(stderr, "'%s' is the input file; choose another output\n", ofname);
-        exit(1);
-    }
-
-    if (!g_test && !out_is_stdout && !overwrite)
-    {
-        FILE* f=fopen(ofname, "rb");
-        if (f)
-        {
-            fclose(f);
-
-            // Ask only a terminal. Without one, the answer would be read from
-            // whatever standard input is: a script would hang, and with '-' as
-            // the input it would eat the first byte of the data.
-            if (in_is_stdin || !bcm_stdin_is_tty())
-            {
-                fprintf(stderr, "File '%s' already exists; use -f to overwrite it\n", ofname);
-                exit(1);
-            }
-
-            fprintf(stderr, "File '%s' already exists. Overwrite (y/n)? ", ofname);
-            fflush(stderr);
-
-            if (getchar()!='y')
-            {
-                fprintf(stderr, "Not overwritten\n");
-                exit(1);
-            }
-        }
-    }
-
-    if (decompress)
-    {
-        const U32 id=ReadU32LE(in);
-        uint32_t filter=0;
-        int method_in=0;
-        int max_block=BCM_MAX_BLOCK_MB<<20;
-
-        if (id==BCM2_ID)
-        {
-            // bcm-ex 2 container: flags, method, block size.
-            const int flags=getc(in);
-            const int method=getc(in);
-            const U32 blk=ReadU32LE(in);
-
-            if (flags<0 || method<0 || blk==0)
-            {
-                fprintf(stderr, "%s: Corrupt header\n", argv[1]);
-                return 1;
-            }
-            if (method<0 || method>2)
-            {
-                fprintf(stderr, "%s: Unsupported method %d\n", argv[1], method);
-                return 1;
-            }
-            if ((flags & ~(BCM2_FLAG_X86|BCM2_FLAG_LZP))!=0)
-            {
-                fprintf(stderr, "%s: Unsupported flags 0x%x\n", argv[1], flags);
-                return 1;
-            }
-            if (flags & BCM2_FLAG_LZP)
-            {
-                // The LZP stage measured worse with the BWT on every sample and
-                // is not written by this version; refuse rather than guess.
-                fprintf(stderr, "%s: LZP streams are not supported\n", argv[1]);
-                return 1;
-            }
-            filter=uint32_t(flags);
-            method_in=method;
-            if (blk<U32(max_block))
-                max_block=int(blk);
-        }
-        else if (id!=BCM_ID)
-        {
-            fprintf(stderr, "%s: Not in BCM format\n", argv[1]);
-            return 1;
-        }
-        // id == BCM_ID: BCM 1.65 / bcm-ex 1.x, no filter, no extra header.
-
-        if (!g_test)
-        {
-            if (out_is_stdout)
-            {
-                bcm_set_binary_stdout();
-                out=stdout;
-            }
-            else
-            {
-                out=fopen(ofname, "wb");
-            }
-            if (!out)
-            {
-                perror(ofname);
-                exit(1);
-            }
-        }
-
-        fprintf(stderr, "Decompressing '%s':\n", argv[1]);
-
-        if (method_in==2)
-            Decompress<CM2>(filter, max_block);
-        else if (method_in==1)
-            Decompress<CM1>(filter, max_block);
-        else
-            Decompress<CM>(filter, max_block);
-    }
-    else
-    {
-        if (out_is_stdout)
-        {
-            bcm_set_binary_stdout();
-            out=stdout;
-        }
-        else
-        {
-            out=fopen(ofname, "wb");
-        }
-        if (!out)
-        {
-            perror(ofname);
-            exit(1);
-        }
-
-        // v2 container. The x86 filter is applied only when it is likely to
-        // help: it pays off on machine code and costs a fraction of a percent
-        // on everything else, so the decision is made from the data.
-        uint32_t filter=0;
-        if (g_x86_mode==1)
-            filter|=BCM2_FLAG_X86;
-        else if (g_x86_mode==0 && LooksLikeX86(in, bsize))
-            filter|=BCM2_FLAG_X86;
-
-        WriteU32LE(out, BCM2_ID);
-        putc(int(filter&0xFF), out);
-        putc(method, out);
-        WriteU32LE(out, U32(bsize));
-
-        fprintf(stderr, "Compressing '%s'%s:\n", argv[1],
-                (filter&BCM2_FLAG_X86)? " (x86 filter)": "");
-
-        if (method==2)
-            Compress<CM2>(bsize, filter);
-        else if (method==1)
-            Compress<CM1>(bsize, filter);
-        else
-            Compress<CM>(bsize, filter);
-    }
-
-    {
-        const S64 a=InPos();
-        const S64 b=g_test? 0: OutPos();
-        const double sec=std::chrono::duration<double>(
-            std::chrono::steady_clock::now()-start).count();
-        if (a>=0 && b>=0)
-            fprintf(stderr, "%lld -> %lld in %.1f sec\n",
-                    (long long)a, (long long)b, sec);
-    }
-
-    if (in!=stdin)
-        fclose(in);
-
-    if (!g_test && !out_is_stdout)
-    {
-        if (fclose(out))
-        {
-            // A full disk is only visible here: report it.
-            perror("Fclose() failed");
-            exit(1);
-        }
-    }
-    else if (out_is_stdout)
-    {
-        fflush(stdout);
-    }
-
-    // Restore the input file's timestamps on the output, as bcm 1.65 does.
-    // A failure here is not worth losing a correctly written file over.
-    if (!in_is_stdin && !g_test && !out_is_stdout)
-    {
-        bcm_stat_t sb;
-        if (bcm_stat(argv[1], &sb)==0)
-        {
-            bcm_utimbuf_t ub;
-            ub.actime=sb.st_atime;
-            ub.modtime=sb.st_mtime;
-            if (bcm_utime(ofname, &ub))
-                perror("Utime() failed");
-        }
-    }
-
-    return 0;
-}
+#include "cli.h"
