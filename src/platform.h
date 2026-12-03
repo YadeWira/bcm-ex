@@ -39,6 +39,11 @@ What it hides:
   bcm_stat                file size and times (struct stat on POSIX,
                           struct _stati64 on Windows)
   bcm_utime               restore the input file's timestamps on the output
+  bcm_stdin_is_tty        whether standard input is a terminal (where asking
+                          a question can be answered)
+  bcm_same_file           whether a path names the file already open as the
+                          input (same device and inode; on Windows, same
+                          volume and file ID), so links are caught as well
 
 */
 
@@ -76,6 +81,13 @@ What it hides:
 #  include <io.h>
 #  include <fcntl.h>
 #  include <sys/utime.h>
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
 
 #  define bcm_fseek  _fseeki64
 #  define bcm_ftell  _ftelli64
@@ -100,6 +112,29 @@ static inline void bcm_set_binary_stdin(void)
     _setmode(_fileno(stdin), _O_BINARY);
 }
 
+static inline int bcm_stdin_is_tty(void)
+{
+    return _isatty(_fileno(stdin));
+}
+
+static inline int bcm_same_file(FILE* in, const char* path)
+{
+    BY_HANDLE_FILE_INFORMATION a, b;
+    HANDLE h=(HANDLE)_get_osfhandle(_fileno(in));
+    if (h==INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h, &a))
+        return 0; /* a pipe or a console: it cannot be the output file */
+    HANDLE o=CreateFileA(path, 0, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (o==INVALID_HANDLE_VALUE)
+        return 0; /* the output does not exist yet */
+    const BOOL got=GetFileInformationByHandle(o, &b);
+    CloseHandle(o);
+    return got
+        && a.dwVolumeSerialNumber==b.dwVolumeSerialNumber
+        && a.nFileIndexHigh==b.nFileIndexHigh
+        && a.nFileIndexLow==b.nFileIndexLow;
+}
+
 #else
 
 #  include <unistd.h>
@@ -118,6 +153,19 @@ typedef struct utimbuf  bcm_utimbuf_t;
 /* Nothing to do: POSIX streams are always binary. */
 static inline void bcm_set_binary_stdout(void) {}
 static inline void bcm_set_binary_stdin(void) {}
+
+static inline int bcm_stdin_is_tty(void)
+{
+    return isatty(fileno(stdin));
+}
+
+static inline int bcm_same_file(FILE* in, const char* path)
+{
+    struct stat a, b;
+    if (fstat(fileno(in), &a)!=0 || stat(path, &b)!=0)
+        return 0; /* the output does not exist yet */
+    return a.st_dev==b.st_dev && a.st_ino==b.st_ino;
+}
 
 #endif
 
