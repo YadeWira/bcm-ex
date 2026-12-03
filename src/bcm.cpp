@@ -991,7 +991,10 @@ static void Usage(FILE* f)
             "\n"
             "Use '-' as infile to read standard input, and as outfile to write\n"
             "standard output. Without an outfile the name is derived from infile\n"
-            "('.bcm' is added, or removed when decompressing).\n");
+            "('.bcm' is added, or removed when decompressing).\n"
+            "\n"
+            "Exit status: 0 success, 1 a file could not be processed,\n"
+            "2 a usage error.\n");
 }
 
 int main(int argc, char** argv)
@@ -1042,7 +1045,7 @@ int main(int argc, char** argv)
                 {
                     fprintf(stderr, "Block size is out of range (1..%d MB)\n",
                             BCM_MAX_BLOCK_MB);
-                    exit(1);
+                    exit(2);
                 }
                 bsize=int(mb<<20);
                 i=int(end-argv[1])-1; // the digits are consumed here
@@ -1061,7 +1064,7 @@ int main(int argc, char** argv)
                 if (end==v || errno || t<0 || t>256)
                 {
                     fprintf(stderr, "Thread count is out of range (0..256)\n");
-                    exit(1);
+                    exit(2);
                 }
                 g_threads=int(t);
                 i=int(end-argv[1])-1; // the digits are consumed here
@@ -1078,7 +1081,7 @@ int main(int argc, char** argv)
                 else
                 {
                     fprintf(stderr, "Unknown method: use -m0, -m1 or -m2\n");
-                    exit(1);
+                    exit(2);
                 }
                 break;
             case 't':
@@ -1097,7 +1100,7 @@ int main(int argc, char** argv)
                 break;
             default:
                 fprintf(stderr, "Unknown option '-%c'\n", argv[1][i]);
-                exit(1);
+                exit(2);
             }
         }
         --argc;
@@ -1119,10 +1122,17 @@ int main(int argc, char** argv)
     g_threads=1; // built without OpenMP
 #endif
 
+    // Exit status: 0 success, 1 a file could not be processed (missing,
+    // damaged, refused), 2 a usage error (bad option or arguments).
     if (argc<2)
     {
         Usage(stderr);
-        exit(1);
+        exit(2);
+    }
+    if (argc>3)
+    {
+        fprintf(stderr, "Too many arguments: bcm [options] infile [outfile]\n");
+        exit(2);
     }
 
     const int in_is_stdin=!strcmp(argv[1], "-");
@@ -1156,7 +1166,7 @@ int main(int argc, char** argv)
         if (in_is_stdin)
         {
             fprintf(stderr, "An output file is required when reading standard input\n");
-            exit(1);
+            exit(2);
         }
 
         const size_t len=strlen(argv[1]);
@@ -1174,12 +1184,10 @@ int main(int argc, char** argv)
             }
             else
             {
-                if (len+4>=sizeof(ofname))
-                {
-                    fprintf(stderr, "Input file name is too long\n");
-                    exit(1);
-                }
-                snprintf(ofname, sizeof(ofname), "%s.out", argv[1]);
+                // No name to derive: never invent one (1.x wrote 'file.out').
+                fprintf(stderr, "'%s' does not end in .bcm: give the output name "
+                        "(bcm -d %s outfile)\n", argv[1], argv[1]);
+                exit(1);
             }
         }
         else
@@ -1202,12 +1210,30 @@ int main(int argc, char** argv)
         strcpy(ofname, argv[2]);
     }
 
+    // Opening the output truncates it, so writing onto the input would destroy
+    // it before a byte is read: refused even with -f, also through a symlink
+    // or a hard link.
+    if (!g_test && !out_is_stdout && bcm_same_file(in, ofname))
+    {
+        fprintf(stderr, "'%s' is the input file; choose another output\n", ofname);
+        exit(1);
+    }
+
     if (!g_test && !out_is_stdout && !overwrite)
     {
         FILE* f=fopen(ofname, "rb");
         if (f)
         {
             fclose(f);
+
+            // Ask only a terminal. Without one, the answer would be read from
+            // whatever standard input is: a script would hang, and with '-' as
+            // the input it would eat the first byte of the data.
+            if (in_is_stdin || !bcm_stdin_is_tty())
+            {
+                fprintf(stderr, "File '%s' already exists; use -f to overwrite it\n", ofname);
+                exit(1);
+            }
 
             fprintf(stderr, "File '%s' already exists. Overwrite (y/n)? ", ofname);
             fflush(stderr);

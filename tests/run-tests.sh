@@ -209,7 +209,7 @@ pin "-m1 stream is unchanged" "$TMP/text.m1.bcm" 9f522fa9c0d86f4d940c0786ee57738
 pin "-m2 stream is unchanged" "$TMP/text.m2.bcm" c8ad9e803a1048ee21c52e8a6539f540
 
 "$BCM" -m3 -f "$TMP/text.bin" "$TMP/text.m3.bcm" >/dev/null 2>&1
-check_exit "-m3 is refused" 1 $?
+check_exit "-m3 is refused" 2 $?
 
 # A method byte this version does not know must be refused, not guessed at.
 cp "$TMP/hello.bcm" "$TMP/method9.bcm"
@@ -294,9 +294,9 @@ check_file "-m1 output is the same with -j3" "$TMP/multi1.j1.bcm" "$TMP/multi1.j
 check_exit "test multi -m1 -j3" 0 $?
 
 "$BCM" -jx -f "$TMP/hello.txt" "$TMP/x.bcm" >/dev/null 2>&1
-check_exit "a non-numeric thread count is rejected" 1 $?
+check_exit "a non-numeric thread count is rejected" 2 $?
 "$BCM" -j9999 -f "$TMP/hello.txt" "$TMP/x.bcm" >/dev/null 2>&1
-check_exit "an absurd thread count is rejected" 1 $?
+check_exit "an absurd thread count is rejected" 2 $?
 
 # 5. The command line behaves.
 
@@ -307,23 +307,70 @@ check_exit "-h exits 0" 0 $?
 check_exit "-V exits 0" 0 $?
 
 "$BCM" >/dev/null 2>&1
-check_exit "no arguments is an error" 1 $?
+check_exit "no arguments is an error" 2 $?
 
 "$BCM" -Z >/dev/null 2>&1
-check_exit "an unknown option is an error" 1 $?
+check_exit "an unknown option is an error" 2 $?
 
 "$BCM" -b0 -f "$TMP/hello.txt" "$TMP/x.bcm" >/dev/null 2>&1
-check_exit "-b0 is rejected" 1 $?
+check_exit "-b0 is rejected" 2 $?
 
 "$BCM" -b99999 -f "$TMP/hello.txt" "$TMP/x.bcm" >/dev/null 2>&1
-check_exit "an absurd block size is rejected" 1 $?
+check_exit "an absurd block size is rejected" 2 $?
 
 "$BCM" -b -f "$TMP/hello.txt" "$TMP/x.bcm" >/dev/null 2>&1
-check_exit "a missing block size is rejected" 1 $?
+check_exit "a missing block size is rejected" 2 $?
 
 # Options that bcm 1.65 accepted and ignored must still be accepted.
 "$BCM" -9 -f "$TMP/hello.txt" "$TMP/level9.bcm" >/dev/null 2>&1
 check_exit "-9 is accepted and ignored" 0 $?
+
+# The output can never be the input, not even with -f: opening the output
+# truncates it before the input is read. Also through a hard or symbolic link
+# (where the file system lets the test make one).
+cp "$TMP/hello.txt" "$TMP/self.txt"
+"$BCM" -f "$TMP/self.txt" "$TMP/self.txt" >/dev/null 2>&1
+check_exit "output = input is refused with -f" 1 $?
+check_file "output = input leaves the input intact" "$TMP/hello.txt" "$TMP/self.txt"
+cp "$TMP/hello.bcm" "$TMP/self.bcm"
+"$BCM" -d -f "$TMP/self.bcm" "$TMP/self.bcm" >/dev/null 2>&1
+check_exit "decompressing onto the input is refused" 1 $?
+check_file "decompressing onto the input leaves it intact" "$TMP/hello.bcm" "$TMP/self.bcm"
+if ln "$TMP/self.txt" "$TMP/self.hard" 2>/dev/null; then
+    "$BCM" -f "$TMP/self.txt" "$TMP/self.hard" >/dev/null 2>&1
+    check_exit "output = input through a hard link is refused" 1 $?
+    check_file "a hard link to the input is left intact" "$TMP/hello.txt" "$TMP/self.txt"
+fi
+if ln -s "$TMP/self.txt" "$TMP/self.sym" 2>/dev/null && [ -L "$TMP/self.sym" ]; then
+    "$BCM" -f "$TMP/self.txt" "$TMP/self.sym" >/dev/null 2>&1
+    check_exit "output = input through a symlink is refused" 1 $?
+    check_file "a symlink to the input is left intact" "$TMP/hello.txt" "$TMP/self.txt"
+fi
+"$BCM" -f - "$TMP/self.txt" < "$TMP/self.txt" >/dev/null 2>&1
+check_exit "standard input redirected from the output is refused" 1 $?
+check_file "standard input redirected from the output is left intact" "$TMP/hello.txt" "$TMP/self.txt"
+
+# More than two file arguments is a usage error, not silently ignored.
+"$BCM" -f "$TMP/hello.txt" "$TMP/x.bcm" "$TMP/y.bcm" >/dev/null 2>&1
+check_exit "three file arguments is a usage error" 2 $?
+
+# Decompressing a name without .bcm and no output name: refused, and no
+# invented 'file.out' (what 1.x wrote).
+cp "$TMP/hello.bcm" "$TMP/nosuffix"
+rm -f "$TMP/nosuffix.out"
+"$BCM" -d "$TMP/nosuffix" >/dev/null 2>&1
+check_exit "-d without .bcm and no output name is refused" 1 $?
+if [ -e "$TMP/nosuffix.out" ]; then bad "-d without .bcm wrote nosuffix.out"; else ok; fi
+"$BCM" -d -f "$TMP/nosuffix" "$TMP/nosuffix.txt" >/dev/null 2>&1
+check_exit "-d without .bcm works with an output name" 0 $?
+check_file "-d without .bcm and an output name round-trips" "$TMP/hello.txt" "$TMP/nosuffix.txt"
+
+# No terminal to ask: an existing output is refused at once, without reading
+# an answer from standard input (which may be the data itself).
+cp "$TMP/hello.bcm" "$TMP/keep2.bcm"
+"$BCM" - "$TMP/keep2.bcm" < "$TMP/hello.txt" >/dev/null 2>&1
+check_exit "an existing output with data on standard input is refused" 1 $?
+check_file "an existing output with data on standard input is kept" "$TMP/hello.bcm" "$TMP/keep2.bcm"
 
 # An existing output file is not overwritten without -f.
 cp "$TMP/hello.bcm" "$TMP/keep.bcm"
