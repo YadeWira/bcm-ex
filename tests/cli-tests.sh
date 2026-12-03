@@ -213,7 +213,10 @@ if [ -c /dev/null ]; then
     expect "x to /dev/null" 0 "$BCM" x text.bcm -o /dev/null
     if [ -c /dev/null ]; then ok; else bad "/dev/null is no longer a device"; fi
 fi
-if bcm_have mkfifo && mkfifo fifo 2>/dev/null; then
+# MSYS2's mkfifo makes a FIFO that only MSYS programs see; the native bcm.exe
+# would write a plain file and the reader would wait forever.
+case $(uname -s 2>/dev/null) in MINGW*|MSYS*|CYGWIN*) has_fifo=no ;; *) has_fifo=yes ;; esac
+if [ $has_fifo = yes ] && bcm_have mkfifo && mkfifo fifo 2>/dev/null; then
     cat fifo > fifo.out &
     expect "x into a FIFO" 0 "$BCM" x -f text.bcm -o fifo
     wait
