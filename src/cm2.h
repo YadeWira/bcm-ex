@@ -181,8 +181,8 @@ private:
     {
         if (n==MAX)
         {
-            fprintf(stderr, "Too many model tables\n");
-            exit(1);
+            free(q);
+            throw BcmError("too many model tables", 3); // a bug: the count is fixed
         }
         p[n++]=q;
     }

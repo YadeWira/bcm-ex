@@ -57,8 +57,8 @@ After downloading an archive and `SHA256SUMS` into one folder:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-tar xzf bcm-ex-2.2.1-linux-x86_64.tar.gz
-bcm-ex-2.2.1-linux-x86_64/bcm -V
+tar xzf bcm-ex-2.3.0-linux-x86_64.tar.gz
+bcm-ex-2.3.0-linux-x86_64/bcm -V
 ```
 
 On Windows, unzip and run `bcm.exe`. See [Installing][wInstall].
@@ -138,7 +138,13 @@ make                          # ./bcm, with OpenMP threads if available
 make check                    # round trips, 1.x reading, robustness, command line
 make windows                  # bcm.exe for Windows x64 (mingw-w64); windows32 for x86
 sh tests/check-cross.sh       # every cross build writes the same bytes
+make lib                      # build/libbcmex.a, the codec as a library
 ```
+
+The library ([`src/bcmex.h`](src/bcmex.h)) compresses and decompresses one block
+in memory: reentrant, one thread per call, no OpenMP, errors as return values.
+Its raw block and the `BCM2` file are specified byte by byte in
+[doc/STREAM.md](doc/STREAM.md).
 
 See [Building][wBuild] and [Testing][wTest].
 
