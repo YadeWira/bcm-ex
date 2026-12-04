@@ -215,8 +215,8 @@ if [ -c /dev/null ]; then
 fi
 # MSYS2's mkfifo makes a FIFO that only MSYS programs see; the native bcm.exe
 # would write a plain file and the reader would wait forever.
-case $(uname -s 2>/dev/null) in MINGW*|MSYS*|CYGWIN*) has_fifo=no ;; *) has_fifo=yes ;; esac
-if [ $has_fifo = yes ] && bcm_have mkfifo && mkfifo fifo 2>/dev/null; then
+case $(uname -s 2>/dev/null) in MINGW*|MSYS*|CYGWIN*) windows=yes ;; *) windows=no ;; esac
+if [ $windows = no ] && bcm_have mkfifo && mkfifo fifo 2>/dev/null; then
     cat fifo > fifo.out &
     expect "x into a FIFO" 0 "$BCM" x -f text.bcm -o fifo
     wait
@@ -227,7 +227,9 @@ fi
 
 # A name near the file system's limit still compresses (the temporary is shortened).
 long=nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
-if cp orig "$long" 2>/dev/null; then
+# Not on Windows: there the whole path is limited to 260 characters (MAX_PATH),
+# which the temporary directory plus this name already exceed.
+if [ $windows = no ] && cp orig "$long" 2>/dev/null; then
     expect "a long file name" 0 "$BCM" a "$long"
     exists "a long file name gives its .bcm" "$long.bcm"
     rm -f "$long" "$long.bcm"

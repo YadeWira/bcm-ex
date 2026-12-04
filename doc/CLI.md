@@ -156,6 +156,8 @@ stream checksums pinned in the source; CI checks every cross build.
 - On Windows the arguments are read as UTF-16 and files are opened with the
   wide API, so non-ASCII names work on any code page. Wildcards (`*.bcm`),
   which `cmd.exe` passes through unexpanded, are expanded by bcm itself.
+- On Windows a whole path is limited to 260 characters (`MAX_PATH`), as with
+  most programs; the output's temporary file (`.NAME.PID.bcmtmp`) must fit too.
 
 ## Testing
 
