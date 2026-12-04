@@ -9,8 +9,8 @@ stream that BCM 1.x wrote. Lossless.
 | CI | [![CI][ciBadge]][ciLink] |
 | Latest release | [![Release][relBadge]][relLink] |
 
-    bcm file              # -> file.bcm
-    bcm -d file.bcm       # -> file
+    bcm a file            # -> file.bcm, decoded and compared before it is kept
+    bcm x file.bcm        # -> file
 
 bcm-ex compresses one file into one stream that carries the CRC-32 of the
 original, checked on every decompression. It reads all BCM 1.x streams byte for
@@ -37,7 +37,7 @@ default model is 1.7% smaller than BCM 2.03.
 
 ## Compatibility
 
-| Stream | Written by | bcm-ex 2.1.1 reads it |
+| Stream | Written by | bcm-ex 2.2 reads it |
 |---|---|---|
 | `BCM!` | BCM 1.65, bcm-ex 1.x | yes, byte for byte |
 | `BCM2` method 0 (`-m0`) | bcm-ex 2.0 and later | yes |
@@ -57,8 +57,8 @@ After downloading an archive and `SHA256SUMS` into one folder:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-tar xzf bcm-ex-2.1.1-linux-x86_64.tar.gz
-bcm-ex-2.1.1-linux-x86_64/bcm -V
+tar xzf bcm-ex-2.2.0-linux-x86_64.tar.gz
+bcm-ex-2.2.0-linux-x86_64/bcm -V
 ```
 
 On Windows, unzip and run `bcm.exe`. See [Installing][wInstall].
@@ -67,26 +67,30 @@ On Windows, unzip and run `bcm.exe`. See [Installing][wInstall].
 
 | Command | What it does |
 |---|---|
-| `bcm file [out]` | compress to `file.bcm` (or `out`) |
-| `bcm -d file.bcm [out]` | decompress to `file` (or `out`); a name without `.bcm` needs `out` |
-| `bcm -t file.bcm` | decompress in memory and check the CRC-32; write nothing |
-| `bcm -m0` / `-m1` / `-m2` | model: BCM's (fastest), mixing (default), stronger mixing |
-| `bcm -b#` | block size in MB, 1..2047 (default 16; larger: smaller output, more memory) |
-| `bcm -x` / `-x+` / `-x-` | x86 filter: decide from the data (default), always, never |
-| `bcm -j#` | threads for the BWT (default 4, `-j0` one per processor; same output) |
-| `bcm -f` | overwrite an existing output (never the input itself) |
-| `bcm -V`, `bcm -h` | version, help |
+| `bcm a file...` | compress each to `file.bcm`; the classic `bcm file [out]` still works |
+| `bcm x file.bcm...` | decompress to `file` (classic `-d`); a name without `.bcm` needs an output name |
+| `bcm t file.bcm...` | decode in memory and check the CRC-32; write nothing (classic `-t`) |
+| `bcm info file...` | format, model, block size, memory to decode; `--json` for scripts |
+| `bcm bench file...` / `bcm selftest` | speed on this machine / built-in self-check |
+| `-m0` / `-m1` / `-m2` | model: BCM's (fastest), mixing (default), stronger mixing |
+| `-b#` | block size in MB, 1..2047 (default 16; larger: smaller output, more memory) |
+| `-x` / `-x+` / `-x-` | x86 filter: decide from the data (default), always, never |
+| `-j#`, `--threads=N` | threads for the BWT (default 4, `0` one per processor; same output) |
+| `-o FILE`, `--output-dir=DIR`, `-c`/`--stdout` | where the output goes |
+| `-f`, `--no-verify`, `-n`, `-q` | overwrite, skip the check, dry run, quiet |
+| `-V`, `-h` | version and build, help (`bcm a --help` for one command) |
 
-`-` reads standard input or writes standard output:
-`cat file | bcm -b16 - out.bcm`. Exit status: 0 success, 1 a file could not
-be processed, 2 a usage error; 3 is reserved for an internal error and not
-used yet; 128 + the signal when killed. The common c-ex commands (`a`, `x`, `info`,
-`bench`, `selftest`) are planned for the next version. See [Using bcm][wUsing].
+Options go anywhere on the line; more than two files need `--multiple` or
+`--output-dir`. `-` reads standard input or writes standard output:
+`tar cf - dir | bcm a - -o dir.tar.bcm`. Exit status: 0 success, 1 a file
+could not be processed, 2 a usage error, 3 an internal error (a bug), 128 +
+the signal when killed. Every option in [doc/CLI.md](doc/CLI.md) and
+[Using bcm][wUsing].
 
 ## Benchmarks
 
 Silesia (211,938,580 bytes) and enwik8 (100,000,000 bytes), 100 MB blocks,
-bcm-ex 2.1 (2.1.1 writes the same bytes); sizes do not depend on the machine:
+bcm-ex 2.1 (2.1.1 and 2.2 write the same bytes); sizes do not depend on the machine:
 
 | | bcm-ex 2.0 | **2.1 `-m1`** | **2.1 `-m2`** | BCM 2.03 |
 |---|---:|---:|---:|---:|
@@ -116,12 +120,13 @@ were measured are in [Benchmarks][wBench].
 | Corrupt or truncated stream | refused with exit 1 (CRC-32 or structural check); no crash |
 | Forged header (huge block size) | refused before any memory is reserved |
 | Output is the input (same name, hard link or symlink) | refused with exit 1, also with `-f` |
+| Interrupted run (Ctrl+C, kill, power loss) | no file under the final name: temporary file, fsync, rename |
+| Compression | the new stream is decoded and compared with the input before it is kept |
 | Decoder fuzzing | all three models, also under ASan+UBSan, no crash |
 | Sanitizers | the whole test suite runs under ASan+UBSan in CI |
 
-What it does not do: repair a damaged stream, authenticate its origin, or write
-atomically yet (an interrupted run can leave a partial output; planned for the
-next version). Bugs: see [where to report one][wFAQ]. Details in
+What it does not do: repair a damaged stream or authenticate its origin.
+Bugs: see [where to report one][wFAQ]. Details in
 [Safety and robustness][wSafe].
 
 ## Building
