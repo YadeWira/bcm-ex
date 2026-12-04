@@ -645,6 +645,7 @@ static void ResetCoder()
 // model codes the current block, on the other threads. That costs one more
 // block buffer.
 #define BCM_DEFAULT_THREADS 4
+#define BCM_AUTO_THREADS 8 // the most -j0 uses
 static int g_threads=-1; // -1: not set on the command line, 0: -j0
 
 static int Bwt(U8* buf, int* sa, int n, int threads)
