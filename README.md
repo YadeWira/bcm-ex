@@ -57,8 +57,8 @@ After downloading an archive and `SHA256SUMS` into one folder:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-tar xzf bcm-ex-2.2.0-linux-x86_64.tar.gz
-bcm-ex-2.2.0-linux-x86_64/bcm -V
+tar xzf bcm-ex-2.2.1-linux-x86_64.tar.gz
+bcm-ex-2.2.1-linux-x86_64/bcm -V
 ```
 
 On Windows, unzip and run `bcm.exe`. See [Installing][wInstall].

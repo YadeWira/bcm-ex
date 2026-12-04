@@ -88,7 +88,7 @@ typedef signed long long S64;
 
 #define BCM2_FLAG_X86 1
 #define BCM2_FLAG_LZP 2
-#define BCM_EX_VERSION "2.2.0"
+#define BCM_EX_VERSION "2.2.1"
 
 #define BCM_MAX_BLOCK_MB 2047
 
