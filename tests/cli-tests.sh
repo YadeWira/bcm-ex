@@ -227,9 +227,8 @@ fi
 
 # A name near the file system's limit still compresses (the temporary is shortened).
 long=nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
-# Not on Windows: there the whole path is limited to 260 characters (MAX_PATH),
-# which the temporary directory plus this name already exceed.
-if [ $windows = no ] && cp orig "$long" 2>/dev/null; then
+# On Windows the full path passes MAX_PATH (260) here: bcm adds the \\?\ prefix.
+if cp orig "$long" 2>/dev/null; then
     expect "a long file name" 0 "$BCM" a "$long"
     exists "a long file name gives its .bcm" "$long.bcm"
     rm -f "$long" "$long.bcm"
@@ -263,6 +262,9 @@ contains "info --json non-bcm" out '"bcm":false'
 
 expect "bench" 0 "$BCM" bench -m0 -b1 text
 contains "bench reports speeds" out "MB/s"
+expect "bench -j0" 0 "$BCM" bench -m0 -b1 -j0 text
+_t=$(grep -oE '[0-9]+ threads?:' out | grep -oE '^[0-9]+')
+if [ -n "$_t" ] && [ "$_t" -ge 1 ] && [ "$_t" -le 8 ]; then ok; else bad "-j0 uses 1 to 8 threads, got '$_t'"; fi
 expect "selftest" 0 "$BCM" selftest
 contains "selftest passes" out "all 15 checks passed"
 

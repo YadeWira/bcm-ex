@@ -42,7 +42,7 @@ did. The values of BCM's own options are glued as in 1.65 (`-b16`, `-j8`,
 | `-m0`, `-m1`, `-m2` | model: BCM's original, mixing (default), strong mixing |
 | `-b#` | block size in MB, 1 to 2047 (default 16) |
 | `-x`, `-x+`, `-x-` | x86 filter: decide from the data (default), always, never |
-| `-j#`, `--threads=N` | threads, 0 to 256 (default 4; 0 means one per processor). The output is the same with any number of threads |
+| `-j#`, `--threads=N` | threads, 0 to 256 (default 4; 0 means one per processor, at most 8: more threads only spin and do not make it faster). The output is the same with any number of threads |
 | `-o FILE`, `--output=FILE` | output name (one input only) |
 | `--output-dir=DIR` | put the outputs in DIR |
 | `-c`, `--stdout` | write to standard output |
@@ -156,8 +156,9 @@ stream checksums pinned in the source; CI checks every cross build.
 - On Windows the arguments are read as UTF-16 and files are opened with the
   wide API, so non-ASCII names work on any code page. Wildcards (`*.bcm`),
   which `cmd.exe` passes through unexpanded, are expanded by bcm itself.
-- On Windows a whole path is limited to 260 characters (`MAX_PATH`), as with
-  most programs; the output's temporary file (`.NAME.PID.bcmtmp`) must fit too.
+- On Windows paths longer than 260 characters (`MAX_PATH`) work: bcm passes
+  them to the system with the `\\?\` prefix, without needing the
+  long-path setting of Windows 10.
 
 ## Testing
 

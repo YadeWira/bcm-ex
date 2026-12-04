@@ -57,8 +57,8 @@ After downloading an archive and `SHA256SUMS` into one folder:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-tar xzf bcm-ex-2.2.0-linux-x86_64.tar.gz
-bcm-ex-2.2.0-linux-x86_64/bcm -V
+tar xzf bcm-ex-2.2.1-linux-x86_64.tar.gz
+bcm-ex-2.2.1-linux-x86_64/bcm -V
 ```
 
 On Windows, unzip and run `bcm.exe`. See [Installing][wInstall].
@@ -75,7 +75,7 @@ On Windows, unzip and run `bcm.exe`. See [Installing][wInstall].
 | `-m0` / `-m1` / `-m2` | model: BCM's (fastest), mixing (default), stronger mixing |
 | `-b#` | block size in MB, 1..2047 (default 16; larger: smaller output, more memory) |
 | `-x` / `-x+` / `-x-` | x86 filter: decide from the data (default), always, never |
-| `-j#`, `--threads=N` | threads for the BWT (default 4, `0` one per processor; same output) |
+| `-j#`, `--threads=N` | threads for the BWT (default 4, `0` one per processor up to 8; same output) |
 | `-o FILE`, `--output-dir=DIR`, `-c`/`--stdout` | where the output goes |
 | `-f`, `--no-verify`, `-n`, `-q` | overwrite, skip the check, dry run, quiet |
 | `-V`, `-h` | version and build, help (`bcm a --help` for one command) |

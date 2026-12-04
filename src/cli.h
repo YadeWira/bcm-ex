@@ -1221,8 +1221,8 @@ static void Usage(FILE* f)
 "                  more memory; -m0 BCM's original model, ~3x faster\n"
 "  -b#             block size in MB, 1..2047 (default 16)\n"
 "  -x, -x+, -x-    x86 filter: decide from the data (default), always, never\n"
-"  -j#, --threads=N  threads for the BWT (default 4, 0: one per processor);\n"
-"                  the output is the same with any number of threads\n"
+"  -j#, --threads=N  threads for the BWT (default 4; 0: one per processor, at\n"
+"                  most 8); the output is the same with any number of threads\n"
 "\n"
 "Output:\n"
 "  -o FILE         output file (one input only)\n"
@@ -1680,8 +1680,12 @@ static int Run(int argc, char** argv)
 #if defined(_OPENMP)
     {
         const int procs=omp_get_num_procs();
+        // -j0: one per processor, but at most BCM_AUTO_THREADS. The BWT stops
+        // getting faster around 8 threads, and the threads past that only
+        // spin at libsais' barriers: on 64 processors -j0 burned ten times
+        // the CPU of -j8 and finished later.
         if (g_threads==0)
-            g_threads=procs; // -j0
+            g_threads=procs<BCM_AUTO_THREADS? procs: BCM_AUTO_THREADS;
         else if (g_threads<0)
             g_threads=procs<BCM_DEFAULT_THREADS? procs: BCM_DEFAULT_THREADS;
         if (g_threads>2)
