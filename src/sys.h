@@ -74,6 +74,27 @@ static std::wstring Wide(const std::string& s)
     return w;
 }
 
+// A path for the wide file API. A full path of MAX_PATH (260) characters or
+// more gets the \\?\ prefix, which lifts the limit to about 32767; shorter
+// paths, and device names such as NUL, are passed unchanged.
+static std::wstring WPath(const std::string& s)
+{
+    const std::wstring w=Wide(s);
+    if (w.empty() || w.compare(0, 4, L"\\\\?\\")==0 || w.compare(0, 4, L"\\\\.\\")==0)
+        return w;
+    const DWORD n=GetFullPathNameW(w.c_str(), 0, NULL, NULL);
+    if (n==0 || n<MAX_PATH-12) // 248: the limit for a directory
+        return w;
+    std::wstring full(n, L'\0');
+    const DWORD m=GetFullPathNameW(w.c_str(), n, &full[0], NULL);
+    if (m==0 || m>=n)
+        return w;
+    full.resize(m);
+    if (full.compare(0, 2, L"\\\\")==0)
+        return L"\\\\?\\UNC\\"+full.substr(2); // \\server\share\...
+    return L"\\\\?\\"+full;
+}
+
 static std::string Utf8(const wchar_t* w)
 {
     const int n=WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
@@ -177,7 +198,7 @@ static std::vector<std::string> Args(int argc, char** argv)
 // is open.
 static FILE* OpenHandle(const std::string& path, DWORD access, DWORD disp, const char* mode)
 {
-    HANDLE h=CreateFileW(Wide(path).c_str(), access,
+    HANDLE h=CreateFileW(WPath(path).c_str(), access,
                          FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                          NULL, disp, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h==INVALID_HANDLE_VALUE)
@@ -208,9 +229,35 @@ static FILE* CreateExclusive(const std::string& path)
     return OpenHandle(path, GENERIC_WRITE, CREATE_NEW, "wb");
 }
 
+static time_t FileTimeToTime(const FILETIME& ft)
+{
+    ULARGE_INTEGER t;
+    t.LowPart=ft.dwLowDateTime;
+    t.HighPart=ft.dwHighDateTime;
+    return time_t((t.QuadPart-116444736000000000ULL)/10000000ULL);
+}
+
 static int Stat(const std::string& path, bcm_stat_t* st)
 {
-    return _wstati64(Wide(path).c_str(), st);
+    const std::wstring w=WPath(path);
+    if (w.compare(0, 4, L"\\\\?\\")!=0)
+        return _wstati64(w.c_str(), st);
+    // msvcrt's stat does not take \\?\ paths: fill in what bcm uses.
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(w.c_str(), GetFileExInfoStandard, &d))
+    {
+        SetErrno(GetLastError());
+        return -1;
+    }
+    memset(st, 0, sizeof *st);
+    st->st_mode=(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)? _S_IFDIR|_S_IREAD|_S_IEXEC:
+                _S_IFREG|_S_IREAD|((d.dwFileAttributes&FILE_ATTRIBUTE_READONLY)? 0: _S_IWRITE);
+    st->st_nlink=1;
+    st->st_size=(S64(d.nFileSizeHigh)<<32)|S64(d.nFileSizeLow);
+    st->st_atime=FileTimeToTime(d.ftLastAccessTime);
+    st->st_mtime=FileTimeToTime(d.ftLastWriteTime);
+    st->st_ctime=FileTimeToTime(d.ftCreationTime);
+    return 0;
 }
 
 static int FStat(FILE* f, bcm_stat_t* st)
@@ -248,7 +295,7 @@ static bool IsSpecialOutput(const std::string& path)
 {
     if (IsDeviceName(path))
         return true;
-    const DWORD a=GetFileAttributesW(Wide(path).c_str());
+    const DWORD a=GetFileAttributesW(WPath(path).c_str());
     return a!=INVALID_FILE_ATTRIBUTES && (a&FILE_ATTRIBUTE_DEVICE);
 }
 
@@ -259,18 +306,18 @@ static FILE* OpenDirect(const std::string& path)
 
 static bool IsDir(const std::string& path)
 {
-    const DWORD a=GetFileAttributesW(Wide(path).c_str());
+    const DWORD a=GetFileAttributesW(WPath(path).c_str());
     return a!=INVALID_FILE_ATTRIBUTES && (a&FILE_ATTRIBUTE_DIRECTORY);
 }
 
 static bool Exists(const std::string& path)
 {
-    return GetFileAttributesW(Wide(path).c_str())!=INVALID_FILE_ATTRIBUTES;
+    return GetFileAttributesW(WPath(path).c_str())!=INVALID_FILE_ATTRIBUTES;
 }
 
 static int Remove(const std::string& path)
 {
-    if (DeleteFileW(Wide(path).c_str()))
+    if (DeleteFileW(WPath(path).c_str()))
         return 0;
     SetErrno(GetLastError());
     return -1;
@@ -283,7 +330,7 @@ static int Rename(const std::string& from, const std::string& to, bool replace)
     DWORD fl=MOVEFILE_WRITE_THROUGH;
     if (replace)
         fl|=MOVEFILE_REPLACE_EXISTING;
-    if (MoveFileExW(Wide(from).c_str(), Wide(to).c_str(), fl))
+    if (MoveFileExW(WPath(from).c_str(), WPath(to).c_str(), fl))
         return 0;
     SetErrno(GetLastError());
     return -1;
@@ -305,7 +352,7 @@ static bool SameFile(FILE* f, const std::string& path)
     HANDLE h=(HANDLE)_get_osfhandle(_fileno(f));
     if (h==INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h, &a))
         return false; // a pipe or a console: it cannot be a file
-    HANDLE o=CreateFileW(Wide(path).c_str(), 0, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+    HANDLE o=CreateFileW(WPath(path).c_str(), 0, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                          NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (o==INVALID_HANDLE_VALUE)
         return false;
@@ -315,16 +362,26 @@ static bool SameFile(FILE* f, const std::string& path)
         && a.nFileIndexHigh==b.nFileIndexHigh && a.nFileIndexLow==b.nFileIndexLow;
 }
 
+// Through handles, so long paths work too, and to 100 ns.
 static void CopyTimes(const std::string& from, const std::string& to)
 {
-    struct _stati64 st;
-    if (_wstati64(Wide(from).c_str(), &st)==0)
-    {
-        struct _utimbuf ub;
-        ub.actime=st.st_atime;
-        ub.modtime=st.st_mtime;
-        _wutime(Wide(to).c_str(), &ub);
-    }
+    FILETIME a, m;
+    HANDLE h=CreateFileW(WPath(from).c_str(), FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h==INVALID_HANDLE_VALUE)
+        return;
+    const BOOL got=GetFileTime(h, NULL, &a, &m);
+    CloseHandle(h);
+    if (!got)
+        return;
+    h=CreateFileW(WPath(to).c_str(), FILE_WRITE_ATTRIBUTES,
+                  FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                  NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h==INVALID_HANDLE_VALUE)
+        return;
+    SetFileTime(h, NULL, &a, &m);
+    CloseHandle(h);
 }
 
 // Calls f(name, mtime) for each regular file in dir.
@@ -332,7 +389,7 @@ template<class F>
 static void ListDir(const std::string& dir, F f)
 {
     WIN32_FIND_DATAW d;
-    HANDLE h=FindFirstFileW(Wide(dir+"\\*").c_str(), &d);
+    HANDLE h=FindFirstFileW(WPath(dir+"\\*").c_str(), &d);
     if (h==INVALID_HANDLE_VALUE)
         return;
     do
@@ -387,7 +444,7 @@ static void SetTempToRemove(const std::string& path)
     InterlockedExchange(&g_cancel_set, 0);
     if (!path.empty())
     {
-        const std::wstring w=Wide(path);
+        const std::wstring w=WPath(path);
         if (w.size()<32767)
         {
             memcpy(g_cancel_tmp, w.c_str(), (w.size()+1)*sizeof(wchar_t));
