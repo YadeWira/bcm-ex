@@ -80,8 +80,16 @@ jobs:
       - name: Preprocessing stage tests
         run: make stage-tests
 
+      # With the same flags as the build, so the library and its test are
+      # built for the same target (i386, sanitizers).
       - name: Test suite
-        run: make check
+        run: |
+          make check \
+            CC="${{ matrix.cc }}" \
+            CXX="${{ matrix.cxx }}" \
+            CFLAGS="-O2 ${{ matrix.extra }}" \
+            CXXFLAGS="-O2 ${{ matrix.extra }}" \
+            LDFLAGS="${{ matrix.extra }}"
 
       # make check already ran check-libsais.sh and check-compat.sh; this
       # repeats compatibility on every platform that can run the binary.
@@ -139,6 +147,19 @@ jobs:
           sh tests/run-tests.sh ./bcm.exe
           sh tests/cli-tests.sh ./bcm.exe
 
+      - name: Library tests
+        shell: msys2 {0}
+        run: |
+          make api-test \
+            CC=${{ matrix.prefix }}-gcc \
+            CXX=${{ matrix.prefix }}-g++ \
+            AR=ar \
+            CFLAGS="-O2 -D_WIN32_WINNT=0x0601" \
+            CXXFLAGS="-O2 -D_WIN32_WINNT=0x0601" \
+            LDFLAGS="-static -static-libgcc -static-libstdc++ -s" \
+            BUILD=build/win
+          ./build/win/api-test.exe
+
       - name: Compatibility with BCM 1.65
         shell: msys2 {0}
         run: sh tests/check-compat.sh ./bcm.exe
@@ -160,7 +181,10 @@ jobs:
         run: make stage-tests
 
       - name: Test suite
-        run: make check
+        run: |
+          make check CC=clang CXX=clang++ \
+               CFLAGS="-O2" \
+               CXXFLAGS="-O2 -mmacosx-version-min=11.0"
 
       - name: Compatibility with BCM 1.65
         run: sh tests/check-compat.sh ./bcm

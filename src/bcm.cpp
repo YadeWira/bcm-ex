@@ -38,104 +38,17 @@ instead of trusted, and the input timestamps are restored safely.
 
 */
 
-#include "platform.h"
-
-#include <errno.h>
-#include <limits.h>
+#include "codec.h"
 
 #include <chrono>
-#include <string>
-#include <stdarg.h>
 
-// Threads come from OpenMP, here and inside libsais (built with
-// -DLIBSAIS_OPENMP). Without OpenMP everything runs on one thread and -j is
-// accepted and ignored.
-#if defined(_OPENMP) && !defined(LIBSAIS_OPENMP)
-#define LIBSAIS_OPENMP // declares the libsais_*_omp functions
-#endif
-#include "libsais.h"
-#if defined(_OPENMP)
-#include <omp.h>
-#endif
-
-#include "x86f.h"
-
-typedef unsigned char U8;
-typedef unsigned short U16;
-typedef unsigned int U32;
-typedef unsigned long long U64;
-typedef signed long long S64;
-
-#define BCM_ID 0x214D4342 // "BCM!"  (BCM 1.x; read-only in bcm-ex 2)
-#define BCM2_ID 0x324D4342 // "BCM2" (bcm-ex 2 format)
-
-// Container version 2:
-//
-//   "BCM2"  4 bytes
-//   flags   1 byte    bit 0: an x86 BCJ filter was applied to each block
-//                     bit 1: LZP was applied to each block
-//   method  1 byte    0: BCM's model (bcm 1.x, bcm-ex 2.0)
-//                     1: logistic mixing, fast (bcm-ex 2.1, cm1.h)
-//                     2: logistic mixing, strong (bcm-ex 2.1, cm2.h)
-//   block   4 bytes   block size in bytes, little-endian
-//
-// Then the same arithmetic-coded stream as 1.x: per block the length, the BWT
-// index and the bytes, ending with a zero length and the CRC-32 of the whole
-// input. Keeping the block layout identical means the existing model, encoder
-// and decoder are reused unchanged; what v2 adds is the filter stage in front
-// and a header that says so. The method byte picks the model that codes the
-// bytes; the block layout is the same for all of them.
-
-#define BCM2_FLAG_X86 1
-#define BCM2_FLAG_LZP 2
 #define BCM_EX_VERSION "2.2.1"
 
-#define BCM_MAX_BLOCK_MB 2047
-
-// Globals
-
+// The file the command line is working on.
 static FILE* in;
 static FILE* out;
 
-// Errors. The codec never exits by itself: it throws BcmError, and the command
-// line reports the file and goes on with the next one. code 1: the file could
-// not be processed (missing, damaged, refused, disk full); code 3: an internal
-// error, which is a bug. Nothing throws on a worker thread: the code that runs
-// in an OpenMP section only sets flags, checked after the section.
-struct BcmError
-{
-    std::string msg;
-    int code;
-    BcmError(const std::string& m, int c): msg(m), code(c) {}
-};
-
-static std::string Format(const char* fmt, va_list ap)
-{
-    char buf[1024];
-    vsnprintf(buf, sizeof(buf), fmt, ap);
-    return std::string(buf);
-}
-
-#if defined(__GNUC__)
-__attribute__((noreturn, format(printf, 1, 2)))
-#endif
-static void Fail(const char* fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    const std::string m=Format(fmt, ap);
-    va_end(ap);
-    throw BcmError(m, 1);
-}
-
-// "Read error: <strerror>" for the current errno.
-#if defined(__GNUC__)
-__attribute__((noreturn))
-#endif
-static void FailErrno(const char* what)
-{
-    Fail("%s: %s", what, strerror(errno));
-}
+static CRC crc;
 
 // The stream header is little-endian and is written byte by byte, so a build on
 // any host writes the same four bytes.
@@ -151,411 +64,10 @@ static void WriteU32LE(FILE* f, U32 x)
         FailErrno("Write error");
 }
 
-// Unaligned little-endian load. A plain pointer cast is undefined behaviour in
-// C++ and faults on strict-alignment targets; compilers turn this into one load.
-
-static inline U32 LoadU32LE(const U8* p)
-{
-    return U32(p[0])|(U32(p[1])<<8)|(U32(p[2])<<16)|(U32(p[3])<<24);
-}
-
-// The coder's byte I/O. It moves one byte at a time, and getc/putc take the
-// stream lock on every call once the process has a second thread (OpenMP's
-// pool, with -j) and always on Windows; a buffer of its own avoids both. Only
-// the coder reads `in` once the block stream has started (the decoder), and
-// only the coder writes `out` (the encoder), so nothing else sees the bytes
-// held here. Pending() keeps the progress report exact.
-
-static U8 g_obuf[1<<16];
-static size_t g_opos=0;
-static int g_out_bad=0; // errno of a failed write, checked by the caller
-
-// Runs on the encoder's thread, which may be an OpenMP worker: it records a
-// failure instead of throwing, and the encoder stops writing after it.
-static void FlushOut()
-{
-    if (g_opos && !g_out_bad && fwrite(g_obuf, 1, g_opos, out)!=g_opos)
-        g_out_bad=errno? errno: EIO;
-    g_opos=0;
-}
-
-static void CheckOut()
-{
-    if (g_out_bad)
-        Fail("Write error: %s", strerror(g_out_bad));
-}
-
-static inline void PutByte(int c)
-{
-    g_obuf[g_opos++]=U8(c);
-    if (g_opos==sizeof(g_obuf))
-        FlushOut();
-}
-
-static U8 g_ibuf[1<<16];
-static size_t g_ipos=0;
-static size_t g_ilen=0;
-static S64 g_iread=0; // bytes of `in` the coder has read, for the progress
-static int g_eof_reads=0;
-static int g_in_bad=0; // 1: read error, 2: input ended long before the stream
-
-// Returns the next byte, or EOF past the end of the input like getc. A valid
-// stream is read to its last byte and at most a few bytes past it (see
-// DecodeBit); a truncated one, or a damaged length, would otherwise make the
-// decoder run on for as many bytes as the block claims, so g_in_bad is set
-// and the decoder stops at its next check (CheckIn). This may run on a
-// worker thread, so it does not exit by itself.
-static int RefillIn()
-{
-    g_ilen=fread(g_ibuf, 1, sizeof(g_ibuf), in);
-    g_ipos=0;
-    g_iread+=S64(g_ilen);
-    if (!g_ilen)
-    {
-        if (ferror(in))
-            g_in_bad=1;
-        else if (++g_eof_reads>1024)
-            g_in_bad=2;
-        return EOF;
-    }
-    return g_ibuf[g_ipos++];
-}
-
-static void CheckIn()
-{
-    if (g_in_bad==1)
-        Fail("Read error");
-    if (g_in_bad)
-        Fail("Unexpected end of file");
-}
-
-static inline int GetByte()
-{
-    return g_ipos<g_ilen? g_ibuf[g_ipos++]: RefillIn();
-}
-
-struct Encoder
-{
-    U32 low;
-    U32 high;
-    U32 code;
-
-    Encoder()
-    {
-        low=0;
-        high=0xFFFFFFFF;
-        code=0;
-    }
-
-    void Flush()
-    {
-        for (int i=0; i<4; ++i)
-        {
-            PutByte(low>>24);
-            low<<=8;
-        }
-        FlushOut();
-    }
-
-    void Init()
-    {
-        for (int i=0; i<4; ++i)
-            code=(code<<8)|GetByte();
-    }
-
-    template<int P_LOG>
-    void EncodeBit(int bit, U32 p)
-    {
-        const U32 mid=low+((U64(high-low)*p)>>P_LOG);
-
-        if (bit)
-            high=mid;
-        else
-            low=mid+1;
-
-        // Renormalize
-        while ((low^high)<(1<<24))
-        {
-            PutByte(low>>24);
-            low<<=8;
-            high=(high<<8)|255;
-        }
-    }
-
-    template<int P_LOG>
-    int DecodeBit(U32 p)
-    {
-        const U32 mid=low+((U64(high-low)*p)>>P_LOG);
-
-        const int bit=(code<=mid);
-        if (bit)
-            high=mid;
-        else
-            low=mid+1;
-
-        // Renormalize. At the very end of a stream this reads past the last
-        // byte the encoder wrote; that is harmless and is what bcm 1.65 does,
-        // so it must not be turned into an error here.
-        while ((low^high)<(1<<24))
-        {
-            low<<=8;
-            high=(high<<8)|255;
-            code=(code<<8)|GetByte();
-        }
-
-        return bit;
-    }
-};
-
-template<int RATE>
-struct Counter
-{
-    U16 p;
-
-    Counter()
-    {
-        p=1<<15; // 0.5
-    }
-
-    void Update1()
-    {
-        p+=(p^0xFFFF)>>RATE;
-    }
-
-    void Update0()
-    {
-        p-=p>>RATE;
-    }
-};
-
-struct CM: Encoder
-{
-    Counter<2> counter0[256];
-    Counter<4> counter1[256][256];
-    Counter<6> counter2[2][256][17];
-    int run;
-    int c1;
-    int c2;
-
-    CM()
-    {
-        run=0;
-        c1=0;
-        c2=0;
-
-        for (int i=0; i<2; ++i)
-        {
-            for (int j=0; j<256; ++j)
-            {
-                for (int k=0; k<=16; ++k)
-                    counter2[i][j][k].p=(k<<12)-(k==16);
-            }
-        }
-    }
-
-    void Put32(U32 x)
-    {
-        for (U32 i=1U<<31; i>0; i>>=1)
-            EncodeBit<1>(x&i, 1); // p=0.5
-    }
-
-    U32 Get32()
-    {
-        U32 x=0;
-        for (int i=0; i<32; ++i)
-            x+=x+DecodeBit<1>(1); // p=0.5
-
-        return x;
-    }
-
-    void Put(int c)
-    {
-        const int f=(run>2);
-
-        int ctx=1;
-        for (int i=128; i>0; i>>=1)
-        {
-            const int p0=counter0[ctx].p;
-            const int p1=counter1[c1][ctx].p;
-            const int p2=counter1[c2][ctx].p;
-            const int p=(((p0+p1)*7)+p2+p2)>>4;
-
-            // SSE with linear interpolation
-            const int j=p>>12;
-            const int x1=counter2[f][ctx][j].p;
-            const int x2=counter2[f][ctx][j+1].p;
-            const int ssep=x1+(((x2-x1)*(p&4095))>>12);
-
-            if (c&i)
-            {
-                EncodeBit<18>(1, p+ssep+ssep+ssep);
-
-                counter0[ctx].Update1();
-                counter1[c1][ctx].Update1();
-                counter2[f][ctx][j].Update1();
-                counter2[f][ctx][j+1].Update1();
-
-                ctx+=ctx+1;
-            }
-            else
-            {
-                EncodeBit<18>(0, p+ssep+ssep+ssep);
-
-                counter0[ctx].Update0();
-                counter1[c1][ctx].Update0();
-                counter2[f][ctx][j].Update0();
-                counter2[f][ctx][j+1].Update0();
-
-                ctx+=ctx;
-            }
-        }
-
-        c2=c1;
-        c1=ctx-256;
-
-        if (c1==c2)
-            ++run;
-        else
-            run=0;
-    }
-
-    int Get()
-    {
-        const int f=(run>2);
-
-        int ctx=1;
-        while (ctx<256)
-        {
-            const int p0=counter0[ctx].p;
-            const int p1=counter1[c1][ctx].p;
-            const int p2=counter1[c2][ctx].p;
-            const int p=(((p0+p1)*7)+p2+p2)>>4;
-
-            // SSE with linear interpolation
-            const int j=p>>12;
-            const int x1=counter2[f][ctx][j].p;
-            const int x2=counter2[f][ctx][j+1].p;
-            const int ssep=x1+(((x2-x1)*(p&4095))>>12);
-
-            if (DecodeBit<18>(p+ssep+ssep+ssep))
-            {
-                counter0[ctx].Update1();
-                counter1[c1][ctx].Update1();
-                counter2[f][ctx][j].Update1();
-                counter2[f][ctx][j+1].Update1();
-
-                ctx+=ctx+1;
-            }
-            else
-            {
-                counter0[ctx].Update0();
-                counter1[c1][ctx].Update0();
-                counter2[f][ctx][j].Update0();
-                counter2[f][ctx][j+1].Update0();
-
-                ctx+=ctx;
-            }
-        }
-
-        c2=c1;
-        c1=ctx-256;
-
-        if (c1==c2)
-            ++run;
-        else
-            run=0;
-
-        return c1;
-    }
-};
-
-struct CRC
-{
-    U32 tab[8][256];
-    U32 crc;
-
-    CRC()
-    {
-        for (int i=0; i<256; ++i)
-        {
-            U32 x=i;
-            for (int j=0; j<8; ++j)
-                x=(x>>1)^(0xEDB88320&-int(x&1));
-            tab[0][i]=x;
-        }
-        for (int i=0; i<256; ++i)
-        {
-            tab[1][i]=(tab[0][i]>>8)^tab[0][tab[0][i]&255];
-            tab[2][i]=(tab[1][i]>>8)^tab[0][tab[1][i]&255];
-            tab[3][i]=(tab[2][i]>>8)^tab[0][tab[2][i]&255];
-            tab[4][i]=(tab[3][i]>>8)^tab[0][tab[3][i]&255];
-            tab[5][i]=(tab[4][i]>>8)^tab[0][tab[4][i]&255];
-            tab[6][i]=(tab[5][i]>>8)^tab[0][tab[5][i]&255];
-            tab[7][i]=(tab[6][i]>>8)^tab[0][tab[6][i]&255];
-        }
-        crc=0xFFFFFFFF;
-    }
-
-    U32 operator()() const
-    {
-        return crc^0xFFFFFFFF;
-    }
-
-    void Reset()
-    {
-        crc=0xFFFFFFFF;
-    }
-
-    void Update(const U8* s, int n)
-    {
-        U32 x=crc;
-        while (n>=8)
-        {
-            const U32 a=LoadU32LE(s);
-            const U32 t=LoadU32LE(s+4);
-            x^=a;
-            x=tab[0][t>>24]
-              ^tab[1][(t>>16)&255]
-              ^tab[2][(t>>8)&255]
-              ^tab[3][t&255]
-              ^tab[4][x>>24]
-              ^tab[5][(x>>16)&255]
-              ^tab[6][(x>>8)&255]
-              ^tab[7][x&255];
-            s+=8;
-            n-=8;
-        }
-        while (n--)
-            x=(x>>8)^tab[0][(x^*s++)&255];
-        crc=x;
-    }
-} crc;
-
-template<typename T>
-inline T* MemAlloc(size_t n)
-{
-    // malloc(0) may return NULL, which is not an error.
-    if (!n)
-        n=1;
-
-    T* p=reinterpret_cast<T*>(malloc(n*sizeof(T)));
-    if (!p)
-        Fail("Out of memory (%.0f MB more were needed)", double(n)*sizeof(T)/1e6);
-    return p;
-}
-
-#include "cm1.h"
-#include "cm2.h"
-
 // x86 filter policy: -1 = always off, 0 = decide from the data, 1 = always on.
 static int g_x86_mode=0;
 
-// Does this input look like machine code in a way that the filter pays off?
-//
-// Measured on Silesia: the filter rewrites 9.4% of ooffice (a Windows DLL) and
-// 0.24% of mozilla (a tar of mixed files, where it costs 0.4%). Counting the
-// bytes the filter would actually rewrite separates the two cleanly, and it is
-// one pass over one block.
+// Decides from the first block of a seekable file and puts the position back.
 static bool LooksLikeX86(FILE* f, int bsize)
 {
     const S64 pos=bcm_ftell(f);
@@ -564,40 +76,16 @@ static bool LooksLikeX86(FILE* f, int bsize)
 
     U8* buf=MemAlloc<U8>(size_t(bsize));
     const int n=int(fread(buf, 1, size_t(bsize), f));
-
-    // A PE, ELF or Mach-O header is decisive on its own.
     bool looks=false;
-    if (n>=4)
+    try
     {
-        const U8* b=buf;
-        if (b[0]=='M' && b[1]=='Z') looks=true;
-        if (b[0]==0x7F && b[1]=='E' && b[2]=='L' && b[3]=='F') looks=true;
-        if (n>=8)
-        {
-            const U32 m=LoadU32LE(b);
-            if (m==0xFEEDFACE || m==0xFEEDFACF || m==0xCFFAEDFE ||
-                m==0xCAFEBABE || m==0xBEBAFECA) looks=true;
-        }
+        looks=LooksLikeX86(buf, n);
     }
-
-    if (!looks)
+    catch (...)
     {
-        U8* copy=MemAlloc<U8>(size_t(n? n: 1));
-        memcpy(copy, buf, size_t(n));
-        uint32_t st=0;
-        st=bcmext::X86Convert(copy, size_t(n), 0, st, true);
-
-        int changed=0;
-        for (int i=0; i<n; ++i)
-            if (copy[i]!=buf[i])
-                ++changed;
-
-        // Above ~1% the filter is rewriting real code and pays off; below it is
-        // noise. Verified against the whole Silesia corpus.
-        looks = (n>0) && (changed*100 > n);
-        free(copy);
+        free(buf);
+        throw;
     }
-
     free(buf);
 
     if (bcm_fseek(f, pos, SEEK_SET))
@@ -624,13 +112,6 @@ static S64 g_out_size=0;      // bytes decoded by the last Decompress
 // Every file starts from the same state.
 static void ResetCoder()
 {
-    g_opos=0;
-    g_out_bad=0;
-    g_ipos=0;
-    g_ilen=0;
-    g_iread=0;
-    g_eof_reads=0;
-    g_in_bad=0;
     g_in_size=0;
     g_out_size=0;
     crc.Reset();
@@ -648,26 +129,19 @@ static void ResetCoder()
 #define BCM_AUTO_THREADS 8 // the most -j0 uses
 static int g_threads=-1; // -1: not set on the command line, 0: -j0
 
-static int Bwt(U8* buf, int* sa, int n, int threads)
+// The coder's sink and source for the command line: `out` and `in`. They may
+// run on an OpenMP worker, so they only report errors (see ByteIO).
+static int WriteOut(void*, const U8* p, size_t n)
 {
-#if defined(_OPENMP)
-    if (threads>1)
-        return libsais_bwt_omp(buf, buf, sa, n, 0, NULL, threads);
-#endif
-    (void)threads;
-    return libsais_bwt(buf, buf, sa, n, 0, NULL);
+    return fwrite(p, 1, n, out)==n? 0: (errno? errno: EIO);
 }
 
-// a has room for n+1 entries. libsais checks idx (1..n) itself; freq must be
-// the true byte counts of buf, which the caller counts as it decodes.
-static int Unbwt(U8* buf, int* a, int n, const int* freq, int idx, int threads)
+static size_t ReadIn(void*, U8* p, size_t cap, int* err)
 {
-#if defined(_OPENMP)
-    if (threads>1)
-        return libsais_unbwt_omp(buf, buf, a, n, freq, idx, threads);
-#endif
-    (void)threads;
-    return libsais_unbwt(buf, buf, a, n, freq, idx);
+    const size_t n=fread(p, 1, cap, in);
+    if (!n && ferror(in))
+        *err=1;
+    return n;
 }
 
 // Is there more input? Works on pipes too.
@@ -709,13 +183,17 @@ static void Compress(int bsize, uint32_t filter)
     U8* buf[2]={NULL, NULL}; // the second one only when two blocks overlap
     int* ptr=NULL;
     M* cm=NULL;
+    ByteIO* io=NULL;
     // Whatever happens, an error included, the buffers and the model go.
     struct Release
     {
-        U8** b; int** p; M** m;
-        ~Release() { free(b[0]); free(b[1]); free(*p); delete *m; }
-    } release={buf, &ptr, &cm};
+        U8** b; int** p; M** m; ByteIO** io;
+        ~Release() { free(b[0]); free(b[1]); free(*p); delete *m; delete *io; }
+    } release={buf, &ptr, &cm, &io};
     (void)release;
+
+    io=new ByteIO;
+    io->write=WriteOut;
 
     buf[0]=MemAlloc<U8>(size_t(bsize));
     S64 block_off=0;
@@ -764,6 +242,7 @@ static void Compress(int bsize, uint32_t filter)
     int n=prepare(buf[0], g_threads, &idx);
 
     cm=new M;
+    cm->io=io;
     S64 coded=0; // bytes the model has coded, for the progress
 
     while (n>0 && !bwt_err)
@@ -813,7 +292,7 @@ static void Compress(int bsize, uint32_t filter)
 
         coded+=n;
         Progress(coded);
-        CheckOut();
+        io->CheckOut();
         CheckCancel();
         n=n2;
         idx=idx2;
@@ -829,7 +308,7 @@ static void Compress(int bsize, uint32_t filter)
     cm->Put32(crc()); // CRC32
 
     cm->Flush();
-    CheckOut();
+    io->CheckOut();
     g_in_size=block_off;
 }
 
@@ -854,14 +333,18 @@ static void Decompress(uint32_t filter, int max_block)
     S64 written=0;
 
     M* cm=NULL;
+    ByteIO* io=NULL;
     struct Release
     {
-        U8** b; U8** c; int** p; M** m;
-        ~Release() { free(b[0]); free(b[1]); free(*c); free(*p); delete *m; }
-    } release={buf, &cmpbuf, &ptr, &cm};
+        U8** b; U8** c; int** p; M** m; ByteIO** io;
+        ~Release() { free(b[0]); free(b[1]); free(*c); free(*p); delete *m; delete *io; }
+    } release={buf, &cmpbuf, &ptr, &cm, &io};
     (void)release;
 
+    io=new ByteIO;
+    io->read=ReadIn;
     cm=new M;
+    cm->io=io;
     cm->Init();
 
     // A block's header: its length (0 at the end of the stream) and its BWT
@@ -869,7 +352,7 @@ static void Decompress(uint32_t filter, int max_block)
     auto header=[&](int* idx) -> int
     {
         const int n=int(cm->Get32());
-        CheckIn();
+        io->CheckIn();
         if (n<=0)
             return 0;
         if (!bsize)
@@ -903,11 +386,11 @@ static void Decompress(uint32_t filter, int max_block)
         U8* const b=buf[s];
         int* const f=freq[s];
         memset(f, 0, sizeof(freq[0]));
-        for (int i=0; i<n && !g_in_bad; ++i)
+        for (int i=0; i<n && !io->in_bad; ++i)
         {
             ++f[b[i]=U8(cm->Get())];
             if (!(i&0xFFFF))
-                Progress(g_iread);
+                Progress(io->iread);
         }
     };
 
@@ -985,7 +468,7 @@ static void Decompress(uint32_t filter, int max_block)
             // tables in its destructor never coexists with that array.
             stored_crc=cm->Get32();
             have_crc=true;
-            CheckIn();
+            io->CheckIn();
             delete cm;
             cm=NULL;
         }
@@ -1017,7 +500,7 @@ static void Decompress(uint32_t filter, int max_block)
                 body(cur, n2);
         }
 
-        CheckIn();
+        io->CheckIn();
         if (err==2)
             Fail("Write error: %s", strerror(werr? werr: EIO));
         if (err==3)
@@ -1029,14 +512,14 @@ static void Decompress(uint32_t filter, int max_block)
 
         n=n2;
         idx=idx2;
-        Progress(g_iread);
+        Progress(io->iread);
         CheckCancel();
     }
 
     if (!have_crc)
     {
         stored_crc=cm->Get32(); // an empty stream
-        CheckIn();
+        io->CheckIn();
     }
     if (stored_crc!=crc())
     {
