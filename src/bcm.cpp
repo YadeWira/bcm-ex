@@ -42,7 +42,7 @@ instead of trusted, and the input timestamps are restored safely.
 
 #include <chrono>
 
-#define BCM_EX_VERSION "2.2.1"
+#define BCM_EX_VERSION "2.3.0"
 
 // The file the command line is working on.
 static FILE* in;
