@@ -18,6 +18,22 @@
 #include <thread>
 #include <vector>
 
+// The out-of-memory test limits the address space of a child process, which
+// sanitizers (they reserve terabytes of shadow memory) do not survive.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define API_TEST_SANITIZER 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define API_TEST_SANITIZER 1
+#endif
+#endif
+#if defined(__linux__) && !defined(API_TEST_SANITIZER)
+#define API_TEST_NOMEM 1
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 static int g_checks=0;
 static int g_fails=0;
 
@@ -273,6 +289,42 @@ int main(int argc, char** argv)
         }
         printf("damaged blocks: %d refused, %d decoded to some bytes\n", refused, decoded);
     }
+
+    // Out of memory is BCMEX_NO_MEMORY, not -1: decode a model 2 block (190 MB
+    // of tables) in a child limited to 64 MB more than it has mapped.
+#ifdef API_TEST_NOMEM
+    {
+        const Bytes in=Sample("text");
+        const Bytes z=Compress(in, 2, 0);
+        Bytes out(in.size());
+        fflush(stdout);
+        const pid_t pid=fork();
+        if (pid==0)
+        {
+            long long mapped=0;
+            if (FILE* f=fopen("/proc/self/statm", "r"))
+            {
+                long pages=0;
+                if (fscanf(f, "%ld", &pages)==1)
+                    mapped=(long long)pages*sysconf(_SC_PAGESIZE);
+                fclose(f);
+            }
+            struct rlimit rl;
+            rl.rlim_cur=rl.rlim_max=rlim_t(mapped+(64LL<<20));
+            if (mapped<=0 || setrlimit(RLIMIT_AS, &rl)!=0)
+                _exit(2);
+            const long long r=bcmex_decompress(&z[0], z.size(), &out[0], out.size());
+            _exit(r==BCMEX_NO_MEMORY? 0: r==-1? 3: 4);
+        }
+        int st=0;
+        Check(pid>0 && waitpid(pid, &st, 0)==pid && WIFEXITED(st) && WEXITSTATUS(st)==0,
+              "out of memory gives BCMEX_NO_MEMORY (child exit "+
+              std::to_string(WIFEXITED(st)? WEXITSTATUS(st): -1)+")");
+        Check(bcmex_decompress(&z[0], z.size(), &out[0], out.size())==(long long)in.size(),
+              "the same block decodes with memory");
+    }
+#endif
+    Check(BCMEX_NO_MEMORY==-2, "BCMEX_NO_MEMORY is -2");
 
     // Threads: eight calls at once give the same blocks as one at a time.
     {

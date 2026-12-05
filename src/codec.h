@@ -76,6 +76,13 @@ struct BcmError
     BcmError(const std::string& m, int c): msg(m), code(c) {}
 };
 
+// Out of memory: an ordinary error to the command line (it catches BcmError),
+// told apart by the library (bcmex_decompress returns -2).
+struct BcmNoMemory: BcmError
+{
+    explicit BcmNoMemory(const std::string& m): BcmError(m, 1) {}
+};
+
 static inline std::string Format(const char* fmt, va_list ap)
 {
     char buf[1024];
@@ -506,7 +513,12 @@ inline T* MemAlloc(size_t n)
 
     T* p=reinterpret_cast<T*>(malloc(n*sizeof(T)));
     if (!p)
-        Fail("Out of memory (%.0f MB more were needed)", double(n)*sizeof(T)/1e6);
+    {
+        char m[96];
+        snprintf(m, sizeof(m), "Out of memory (%.0f MB more were needed)",
+                 double(n)*sizeof(T)/1e6);
+        throw BcmNoMemory(m);
+    }
     return p;
 }
 

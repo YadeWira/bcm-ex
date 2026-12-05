@@ -240,11 +240,20 @@ extern "C" long long bcmex_decompress(const void* src, size_t n, void* dst, size
         b.drop(b.model);
         b.model=NULL;
         b.sa=MemAlloc<int>(size_t(len)+1);
-        if (Unbwt(out, b.sa, len, freq, idx, 1)!=0)
-            return -1;
+        const int r=Unbwt(out, b.sa, len, freq, idx, 1);
+        if (r!=0)
+            return r==-2? BCMEX_NO_MEMORY: -1; // libsais: -2 is a failed allocation
         if (flags&kFlagX86)
             bcmext::X86Convert(out, size_t(len), 0, 0, false);
         return len;
+    }
+    catch (BcmNoMemory&)
+    {
+        return BCMEX_NO_MEMORY;
+    }
+    catch (std::bad_alloc&)
+    {
+        return BCMEX_NO_MEMORY;
     }
     catch (...)
     {
@@ -277,6 +286,10 @@ extern "C" long long bcmex_decoded_size(const void* src, size_t n)
         if (bad || len>BCMEX_MAX_BLOCK)
             return -1;
         return len;
+    }
+    catch (std::bad_alloc&)
+    {
+        return BCMEX_NO_MEMORY;
     }
     catch (...)
     {
