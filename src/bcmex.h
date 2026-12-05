@@ -24,7 +24,8 @@ Threads and errors
 - Reentrant: no global state. Any number of calls may run at once on
   different threads; each call uses one thread and does not need OpenMP.
 - Nothing is printed and nothing exits. Errors are return values; the library
-  catches its own exceptions (C++ inside), including out of memory.
+  catches its own exceptions (C++ inside), including out of memory, which
+  bcmex_decompress() reports apart from a damaged block (BCMEX_NO_MEMORY).
 
 Memory
 ------
@@ -75,15 +76,22 @@ extern "C" {
 size_t bcmex_compress(const void *src, size_t n, void *dst, size_t cap,
                       int model, int x86);
 
+/* What bcmex_decompress() and bcmex_decoded_size() return when memory ran
+   out, as opposed to -1 for a damaged block: the same block may decode later,
+   or on a machine with more memory. (Defined since bcm-ex 2.3.1; 2.3.0
+   returned -1 for both.) */
+#define BCMEX_NO_MEMORY (-2)
+
 /* Decompresses the raw block src[0..n-1] into dst, which has room for
-   out_cap bytes. Returns the number of bytes written, or -1 if the block is
-   damaged, needs more than out_cap bytes, or memory ran out. Never writes
-   more than out_cap bytes; after an error the contents of dst are
-   undefined. */
+   out_cap bytes. Returns the number of bytes written; -1 if the block is
+   damaged or needs more than out_cap bytes; BCMEX_NO_MEMORY (-2) if memory
+   ran out. Never writes more than out_cap bytes; after an error the contents
+   of dst are undefined. */
 long long bcmex_decompress(const void *src, size_t n, void *dst, size_t out_cap);
 
 /* The size of the data a raw block decodes to, read from its first bytes
-   (it decodes the length, nothing more), or -1 if the block is damaged. Lets
+   (it decodes the length, nothing more), or -1 if the block is damaged
+   (BCMEX_NO_MEMORY if its 128 KB of buffers could not be allocated). Lets
    the caller size dst before bcmex_decompress(). */
 long long bcmex_decoded_size(const void *src, size_t n);
 
